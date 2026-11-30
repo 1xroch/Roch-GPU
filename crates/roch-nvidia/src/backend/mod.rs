@@ -158,22 +158,8 @@ pub struct NvidiaBackend {
 
     /// How the voltage cap is currently being held, for the UI and diagnostics.
     voltage_lock_mechanism: String,
-    /// Clock cap applied through NVML, in MHz; 0 when none. Tracked because NVML has no getter.
-    nvml_clock_cap_mhz: i32,
-    nvml_cap_voltage_mv: i32,
-    /// The NVAPI boost-lock recipe this driver honours, found by probing; -1 = not yet.
-    lock_recipe: i32,
-    /// Set once NVML has held a cap: this driver's private lock is unverifiable, so stop asking.
-    prefer_nvml: bool,
-
-    /// The clock window the user asked for, so the voltage cap knows not to fight it. Remembered
-    /// rather than read back: NVML will not report a lock (GetClock answers NOT_SUPPORTED for every
-    /// application-clock id, and the event reasons read zero either way — measured). A display
-    /// driver reset clears the lock underneath us; `forget_lock_across_driver_reset` handles that.
-    locked_min_mhz: i32,
-    locked_max_mhz: i32,
-    /// NVML session the window was written in; a change means the driver was reset.
-    lock_epoch: i32,
+    /// Each card's clock lock and voltage-cap mechanism, as this process wrote them.
+    clock_locks: HashMap<usize, ClockLock>,
 
     nvml_index: HashMap<usize, i32>,
     /// Which power-limit payload shape this driver accepts; -1 = not yet determined.
@@ -186,8 +172,31 @@ pub struct NvidiaBackend {
     /// The delta-write recipe (mask, entry flag) this driver honours, found by probing.
     write_recipe: HashMap<usize, ([u32; 4], Option<i32>)>,
     extra_domain_types: HashMap<usize, Vec<i32>>,
-    /// EnableOverclockedPStates has been sent (once per backend, as the C#).
-    oc_enabled: bool,
+    /// The cards EnableOverclockedPStates has been sent to, once each. The C# kept one flag for the
+    /// backend, so on a machine with two cards the second never got it.
+    oc_enabled: Vec<GpuHandle>,
+}
+
+/// One card's clock lock and voltage-cap mechanism, as this process wrote them. Per card: kept once
+/// for the backend, a clock range on one card made a voltage cap on the other refuse its NVML
+/// fallback ("held by the clock range"), and an NVML cap on one was read back as the other's.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ClockLock {
+    /// Clock cap applied through NVML, in MHz; 0 when none. Tracked because NVML has no getter.
+    nvml_cap_mhz: i32,
+    nvml_cap_voltage_mv: i32,
+    /// The NVAPI boost-lock recipe this card's driver honours, found by probing; `None` = not yet.
+    lock_recipe: Option<i32>,
+    /// Set once NVML has held a cap: this card's private lock is unverifiable, so stop asking.
+    prefer_nvml: bool,
+    /// The clock window the user asked for, so the voltage cap knows not to fight it. Remembered
+    /// rather than read back: NVML will not report a lock (GetClock answers NOT_SUPPORTED for every
+    /// application-clock id, and the event reasons read zero either way — measured). A display
+    /// driver reset clears the lock underneath us; `forget_lock_across_driver_reset` handles that.
+    min_mhz: i32,
+    max_mhz: i32,
+    /// NVML session the window was written in; a change means the driver was reset.
+    epoch: i32,
 }
 
 impl Default for NvidiaBackend {
@@ -208,21 +217,25 @@ impl NvidiaBackend {
             tdp_watts: HashMap::new(),
             initialized: false,
             voltage_lock_mechanism: "none".into(),
-            nvml_clock_cap_mhz: 0,
-            nvml_cap_voltage_mv: 0,
-            lock_recipe: -1,
-            prefer_nvml: false,
-            locked_min_mhz: 0,
-            locked_max_mhz: 0,
-            lock_epoch: 0,
+            clock_locks: HashMap::new(),
             nvml_index: HashMap::new(),
             power_strategy: -1,
             curve_mask: HashMap::new(),
             curve_layout: HashMap::new(),
             write_recipe: HashMap::new(),
             extra_domain_types: HashMap::new(),
-            oc_enabled: false,
+            oc_enabled: Vec::new(),
         }
+    }
+
+    /// `gpu`'s clock lock record, created empty on first use.
+    fn clock_lock(&mut self, gpu: usize) -> &mut ClockLock {
+        self.clock_locks.entry(gpu).or_default()
+    }
+
+    /// A copy of `gpu`'s clock lock record; empty for a card never written.
+    fn clock_lock_of(&self, gpu: usize) -> ClockLock {
+        self.clock_locks.get(&gpu).copied().unwrap_or_default()
     }
 
     /// `Initialize`: NVAPI, the physical GPUs, and each one's identity. Read-only. Idempotent —
@@ -563,9 +576,10 @@ impl GpuBackend for NvidiaBackend {
     fn set_memory_lock(&mut self, gpu: usize, min_mhz: i32, max_mhz: i32) -> Result<()> {
         self.set_memory_lock_impl(gpu, min_mhz, max_mhz)
     }
-    /// The NVML clock cap standing in for an ignored voltage lock (see `set_voltage_lock_impl`).
-    fn voltage_cap_clock_mhz(&self, _gpu: usize) -> i32 {
-        self.nvml_clock_cap_mhz.max(0)
+    /// The clock a voltage cap holds the core to, from the live curve (see
+    /// `voltage_cap_clock_mhz_impl`).
+    fn voltage_cap_clock_mhz(&mut self, gpu: usize, cap_mv: i32) -> i32 {
+        self.voltage_cap_clock_mhz_impl(gpu, cap_mv)
     }
     /// NVML reopens its session after a display-driver reset (`nvml::session_epoch`).
     fn driver_reset_count(&self) -> u64 {

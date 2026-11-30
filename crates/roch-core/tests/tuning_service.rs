@@ -1009,6 +1009,10 @@ fn foreign_profiles_are_refused_across_units_and_vendors() {
     assert_eq!(rtx.foreign_owner(&nvidia, rtx50), None, "NVIDIA offsets carry between NVIDIA cards");
     assert_eq!(profile().foreign_owner(&rdna3, radeon), None, "a profile with no GPU recorded still applies");
     assert_eq!(own.foreign_owner(&rdna3, radeon), None, "its own card");
+    // Between two AMD cards nothing is known to carry: the target being offset-based (RDNA 4) does
+    // not make an RDNA 3 profile's absolute 2835 MHz an offset.
+    let rdna4 = GpuCapabilities::default();
+    assert_eq!(own.foreign_owner(&rdna4, "AMD Radeon RX 9070 XT"), Some(radeon), "RDNA 3 profile on RDNA 4");
 
     let mut backend = OffsetStyleBackend::new();
     backend.override_caps = Some(rdna3);
@@ -1338,7 +1342,8 @@ fn manual_curve_overwrite_is_noted() {
 
 /// Writing the core clock range on its own (the XOC lever) must leave a voltage cap in place: on an
 /// RTX 5070 Ti the clock lock took over from the 950 mV cap, and releasing the range did not bring
-/// it back. The mock drops the cap on a range write, as that card did.
+/// it back. The mock keeps both in one lock, as that card does, so the cap written back replaces
+/// the range, and the lever says so, as Apply does.
 #[test]
 fn clock_range_lever_keeps_the_voltage_cap() {
     let svc = new_svc();
@@ -1349,14 +1354,19 @@ fn clock_range_lever_keeps_the_voltage_cap() {
     let ranged =
         TuningProfile { target_voltage_mv: 950, clock_lock_min_mhz: 300, clock_lock_max_mhz: 2500, ..profile() };
     let errs = svc.set_xoc_lever(&ranged, XocLever::CLOCK_RANGE, true);
-    assert!(errs.is_empty(), "{errs:?}");
-    assert_eq!(mock(&svc, |m| m.clock_range_writes.last().copied()), Some((300, 2500)), "the range landed");
+    assert!(only_notes(&errs), "{errs:?}");
+    assert!(
+        errs.iter().any(|e| e.contains("950 mV voltage cap") && e.contains("replaces the clock range")),
+        "the range is not silently replaced: {errs:?}"
+    );
+    assert_eq!(mock(&svc, |m| m.clock_range_writes.last().copied()), Some((300, 2500)), "the range was written");
     assert_eq!(svc.read_voltage_lock_mv(), 950, "the cap is put back after arming the range");
+    assert_eq!(st(&svc).locked_clock_max_mhz, 0, "and holds the card in the range's place");
     let c = calls(&svc);
     assert!(last_index(&c, "SetVoltageLock") >= 0, "the cap was rewritten: {c:?}");
 
     let errs = svc.set_xoc_lever(&ranged, XocLever::CLOCK_RANGE, false);
-    assert!(errs.is_empty(), "{errs:?}");
+    assert!(errs.is_empty(), "nothing replaced on a release: {errs:?}");
     assert_eq!(mock(&svc, |m| m.clock_range_writes.last().copied()), Some((0, 0)), "the range is released");
     assert_eq!(svc.read_voltage_lock_mv(), 950, "and the cap survives that too");
 
@@ -1368,16 +1378,74 @@ fn clock_range_lever_keeps_the_voltage_cap() {
     assert!(!has_call(&plain, "SetVoltageLock"), "no cap was set, so none is written");
 }
 
+/// One lock: a cap replaces an armed Clock Range, so clearing the cap ("Remove flatten" in the curve
+/// editor) must write the range back, or the card runs unpinned while the lever reads as live.
+#[test]
+fn clearing_the_cap_puts_an_armed_range_back() {
+    let svc = new_svc();
+    svc.apply(&TuningProfile {
+        xoc_armed: XocLever::CLOCK_RANGE,
+        clock_lock_min_mhz: 300,
+        clock_lock_max_mhz: 2500,
+        target_voltage_mv: 950,
+        ..profile()
+    });
+    assert_eq!(st(&svc).locked_clock_max_mhz, 0, "the cap replaced the range");
+    svc.set_voltage_lock(0).unwrap();
+    assert_eq!(svc.read_voltage_lock_mv(), 0);
+    let s = st(&svc);
+    assert_eq!((s.locked_clock_min_mhz, s.locked_clock_max_mhz), (300, 2500), "the range is back");
+
+    // Without the lever armed there is nothing to put back.
+    let plain = new_svc();
+    plain.apply(&TuningProfile { target_voltage_mv: 950, ..profile() });
+    let writes = mock(&plain, |m| m.clock_range_writes.len());
+    plain.set_voltage_lock(0).unwrap();
+    assert_eq!(mock(&plain, |m| m.clock_range_writes.len()), writes);
+}
+
 /// The OCP limits count as levers on the card once written, like every other lever.
 #[test]
 fn ocp_levers_are_recorded_as_live() {
     let svc = new_svc();
+    svc.apply(&profile());
     let p = TuningProfile { msvdd_ocp_milliamps: 110_000, ..profile() };
     let errs = svc.set_xoc_lever(&p, XocLever::MSVDD_OCP, true);
     assert!(errs.is_empty(), "{errs:?}");
     assert!(svc.armed_on_card().has(XocLever::MSVDD_OCP), "an armed OCP limit is live on the card");
+    // The applied profile describes the card too, as it does for every other lever.
+    let ap = svc.applied_profile().unwrap();
+    assert!(ap.xoc_armed.has(XocLever::MSVDD_OCP) && ap.msvdd_ocp_milliamps == 110_000, "{ap:?}");
     svc.set_xoc_lever(&p, XocLever::MSVDD_OCP, false);
     assert!(!svc.armed_on_card().has(XocLever::MSVDD_OCP));
+    assert_eq!(svc.applied_profile().unwrap().msvdd_ocp_milliamps, 0, "back to stock");
+}
+
+/// What was seeded for one card is not the next card's: the stock rail ceilings and OCP limits a
+/// disarmed lever writes back, and the voltage ceilings seen under load (which only ever rise, so
+/// a seed for the new card could not bring them down).
+#[test]
+fn switching_cards_forgets_the_old_cards_seeds() {
+    let svc = TuningService::new(Box::new(MockBackend::with_second_gpu()));
+    svc.initialize(0).unwrap();
+    svc.seed_rail_defaults(1040, 990);
+    svc.seed_ocp_defaults(310_000, 125_000);
+    svc.seed_observed_max_voltage(1050);
+    assert_eq!(
+        (svc.nvvdd_default_max_mv(), svc.nvvdd_ocp_default_ma(), svc.observed_max_voltage_mv()),
+        (1040, 310_000, 1050)
+    );
+    svc.select_gpu(1).unwrap();
+    assert_eq!((svc.nvvdd_default_max_mv(), svc.msvdd_default_max_mv()), (0, 0));
+    assert_eq!((svc.nvvdd_ocp_default_ma(), svc.msvdd_ocp_default_ma()), (0, 0));
+    assert_eq!((svc.observed_max_voltage_mv(), svc.observed_max_boosted_voltage_mv()), (0, 0));
+
+    // The settings hand the new card its own, recorded on first sight.
+    let mut s = services::AppSettings::default();
+    assert!(s.seed_card(&svc), "first sight records the stock figures");
+    assert_eq!((svc.nvvdd_default_max_mv(), svc.msvdd_default_max_mv()), (1035, 985));
+    assert_eq!((svc.nvvdd_ocp_default_ma(), svc.msvdd_ocp_default_ma()), (300_000, 120_000));
+    assert!(!s.seed_card(&svc), "and only then");
 }
 
 /// The record of what is on the card follows each write: values that landed, not ones asked for

@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -73,9 +75,7 @@ impl ProfileStore {
         profile.modified_utc = chrono::Utc::now();
         let json = to_indented_json(profile)?;
         let target = self.path_for(&profile.name);
-        let tmp = PathBuf::from(format!("{}.tmp", target.display()));
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &target)?;
+        write_replacing(&target, json.as_bytes())?;
         storage_root::restore_owner(&target);
         Ok(())
     }
@@ -97,15 +97,49 @@ impl ProfileStore {
             .unwrap_or_default()
     }
 
+    /// Through a temp file and a rename ([`write_replacing`]), as profiles and the recovery journal
+    /// are written. Written in place, a crash or power cut mid-write left a truncated file, which
+    /// loads as defaults: the stock rail ceilings and OCP limits recorded on first sight were gone,
+    /// and the next launch recorded whatever the card carried then (possibly a raised rail) as its
+    /// stock.
     pub fn save_settings(&self, s: &AppSettings) -> Result<()> {
-        fs::write(self.settings_path(), to_indented_json(s)?)?;
-        storage_root::restore_owner(&self.settings_path());
+        let target = self.settings_path();
+        write_replacing(&target, to_indented_json(s)?.as_bytes())?;
+        storage_root::restore_owner(&target);
         Ok(())
     }
 
     fn path_for(&self, name: &str) -> PathBuf {
         self.profiles_directory().join(format!("{}.json", sanitize_file_name(name)))
     }
+}
+
+/// Replace `target` with `bytes` all at once: written in full to a temp file of this writer's own,
+/// flushed, then renamed over it, so a reader sees the old file or the new one, never part of one.
+///
+/// The temp file's name carries the process id and a counter. One shared `.tmp` name let two
+/// writers (the window and a `monitor` run from the command line both save the settings) truncate
+/// each other's half-written file and rename it into place torn; a torn settings file loads as
+/// defaults, losing the stock figures recorded on first sight.
+pub(crate) fn write_replacing(target: &Path, bytes: &[u8]) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = PathBuf::from(format!(
+        "{}.{}-{}.tmp",
+        target.display(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, target)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(written?)
 }
 
 /// System.Text.Json's `WriteIndented` uses two spaces, as serde_json's pretty printer does.
@@ -488,6 +522,47 @@ impl Default for AppSettings {
     }
 }
 
+impl AppSettings {
+    /// Hand `svc` what these settings know about the card it has selected — the voltage ceilings
+    /// measured in earlier sessions, and the stock rail ceilings and OCP limits a disarmed lever or
+    /// Reset writes back — recording the stock figures the first time the card is seen. Returns true
+    /// when something was recorded and the settings need saving.
+    ///
+    /// Every path that writes to a card runs this first, after each `select_gpu`: the window, the
+    /// command line, and the logon apply with its crash recovery. The logon path used to run before
+    /// the window seeded anything, so a recovered trial and the startup profile found 0 for every
+    /// stock figure, and a disarmed rail or OCP limit was left where the crashed trial put it (an OCP
+    /// limit survives a reboot) while the journal was cleared as recovered.
+    pub fn seed_card(&mut self, svc: &crate::services::TuningService) -> bool {
+        let name = svc.device().name;
+        let caps = svc.capabilities();
+        if let Some(&mv) = self.observed_max_voltage_by_gpu.get(&name) {
+            svc.seed_observed_max_voltage(mv);
+        }
+        if let Some(&mv) = self.observed_max_boosted_voltage_by_gpu.get(&name) {
+            svc.seed_observed_max_boosted_voltage(mv);
+        }
+        // Recorded the first time this card is seen, then carried forward: a rail offset and an OCP
+        // limit survive a reboot, so a later reading could be an earlier run's value, not stock.
+        let mut recorded = false;
+        let mut record = |map: &mut BTreeMap<String, i32>, can: bool, value: i32| -> i32 {
+            if can && value > 0 && !map.contains_key(&name) {
+                map.insert(name.clone(), value);
+                recorded = true;
+            }
+            map.get(&name).copied().unwrap_or(0)
+        };
+        let nvvdd =
+            record(&mut self.nvvdd_default_max_by_gpu, caps.can_set_voltage_rail, caps.voltage_rail_stock_max_mv);
+        let msvdd = record(&mut self.msvdd_default_max_by_gpu, caps.can_set_msvdd_rail, caps.msvdd_rail_stock_max_mv);
+        let nvvdd_ocp = record(&mut self.nvvdd_ocp_default_by_gpu, caps.can_set_ocp, caps.nvvdd_ocp_stock_milliamps);
+        let msvdd_ocp = record(&mut self.msvdd_ocp_default_by_gpu, caps.can_set_ocp, caps.msvdd_ocp_stock_milliamps);
+        svc.seed_rail_defaults(nvvdd, msvdd);
+        svc.seed_ocp_defaults(nvvdd_ocp, msvdd_ocp);
+        recorded
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,6 +638,29 @@ mod tests {
         assert!(text.contains("\"NvvddDefaultMaxByGpu\""));
         fs::write(store.settings_path(), "{ not json").unwrap();
         assert_eq!(store.load_settings(), AppSettings::default());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Each writer has a temp file of its own. With one shared `settings.json.tmp`, a second writer
+    /// truncated the first one's half-written file and renamed it into place torn.
+    #[test]
+    fn a_save_leaves_another_writers_temp_file_alone() {
+        let dir = temp_dir("settings-tmp");
+        let store = ProfileStore::new(Some(dir.clone())).unwrap();
+        let theirs = PathBuf::from(format!("{}.tmp", store.settings_path().display()));
+        fs::write(&theirs, "another writer, halfway through").unwrap();
+        let mut s = AppSettings::default();
+        s.nvvdd_ocp_default_by_gpu.insert("gpu".into(), 300_000);
+        store.save_settings(&s).unwrap();
+        store.save_settings(&s).unwrap();
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "another writer, halfway through");
+        assert_eq!(store.load_settings(), s);
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp") && e.path() != theirs)
+            .count();
+        assert_eq!(leftovers, 0, "no temp file of ours is left behind");
         let _ = fs::remove_dir_all(dir);
     }
 

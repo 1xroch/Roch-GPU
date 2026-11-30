@@ -181,9 +181,30 @@ impl Job {
     fn new(label: &'static str, run: impl FnOnce(&Shared) -> Outcome + Send + 'static) -> Self {
         Self { label, run: Box::new(run) }
     }
-    /// Run it (on whatever thread the caller is on).
+    /// Run it (on whatever thread the caller is on). A panic inside comes back as an error outcome:
+    /// uncaught, it ended the worker thread, the job never reported, and the window stayed busy —
+    /// every button disabled — until it was closed.
     pub fn run(self, shared: &Shared) -> Outcome {
-        (self.run)(shared)
+        let label = self.label;
+        let job = self.run;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(shared))) {
+            Ok(outcome) => outcome,
+            Err(panic) => {
+                let why = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown error".into());
+                let what = label.trim_end_matches('…');
+                shared.log(&format!("{what} stopped on an internal error: {why}"));
+                Outcome(OutcomeKind::Custom(Box::new(move |vm: &mut MainViewModel| {
+                    vm.set_status_error(format!(
+                        "{what} stopped on an internal error ({why}); the card may be part-way through it. \
+                         Check its settings, or Reset."
+                    ));
+                })))
+            }
+        }
     }
 }
 
@@ -366,43 +387,13 @@ impl MainViewModel {
             busy_label: None,
         };
         let name = vm.device.name.clone();
-        let caps = vm.caps.clone();
 
         // Seed the measured ceilings BEFORE loading the editor: the cap slider defaults to the stock
-        // ceiling, which until an observation is in hand falls back to the V/F table's top.
-        let (nv_default, ms_default, nv_ocp, ms_ocp, rails_recorded) = {
-            let mut s = shared.settings();
-            if let Some(&mv) = s.observed_max_voltage_by_gpu.get(&name) {
-                svc.seed_observed_max_voltage(mv);
-            }
-            if let Some(&mv) = s.observed_max_boosted_voltage_by_gpu.get(&name) {
-                svc.seed_observed_max_boosted_voltage(mv);
-            }
-            // Rail ceilings and OCP limits: recorded the first time this GPU is seen, then carried
-            // forward. Reset has nothing else to restore them to (see AppSettings).
-            let mut recorded = false;
-            let mut record = |map: &mut std::collections::BTreeMap<String, i32>, can: bool, value: i32| {
-                if can && value > 0 && !map.contains_key(&name) {
-                    map.insert(name.clone(), value);
-                    recorded = true;
-                }
-            };
-            record(&mut s.nvvdd_default_max_by_gpu, caps.can_set_voltage_rail, caps.voltage_rail_stock_max_mv);
-            record(&mut s.msvdd_default_max_by_gpu, caps.can_set_msvdd_rail, caps.msvdd_rail_stock_max_mv);
-            record(&mut s.nvvdd_ocp_default_by_gpu, caps.can_set_ocp, caps.nvvdd_ocp_stock_milliamps);
-            record(&mut s.msvdd_ocp_default_by_gpu, caps.can_set_ocp, caps.msvdd_ocp_stock_milliamps);
-            let get = |m: &std::collections::BTreeMap<String, i32>| m.get(&name).copied().unwrap_or(0);
-            (
-                get(&s.nvvdd_default_max_by_gpu),
-                get(&s.msvdd_default_max_by_gpu),
-                get(&s.nvvdd_ocp_default_by_gpu),
-                get(&s.msvdd_ocp_default_by_gpu),
-                recorded,
-            )
-        };
-        svc.seed_ocp_defaults(nv_ocp, ms_ocp);
-        svc.seed_rail_defaults(nv_default, ms_default);
-        if rails_recorded {
+        // ceiling, which until an observation is in hand falls back to the V/F table's top. The rail
+        // ceilings and OCP limits are recorded the first time this GPU is seen, then carried forward:
+        // Reset has nothing else to restore them to (see AppSettings). The logon apply has seeded the
+        // same already; this covers a card selected in the window.
+        if shared.settings().seed_card(&svc) {
             shared.save_settings();
         }
 
@@ -523,9 +514,28 @@ impl MainViewModel {
         // The startup notice belonged to the card selected when the window opened.
         shared.recovery_notice = None;
         shared.service.select_gpu(index)?;
+        // The new card's stock figures, before the recovery below can write to it.
+        if shared.settings().seed_card(&shared.service) {
+            shared.save_settings();
+        }
         // Recovery, and its startup confirmation, are per card.
         match shared.open_recovery() {
-            Ok(recovery) => shared.set_recovery(Some(recovery)),
+            Ok(mut recovery) => {
+                // A launch recovers only the card the window opens on (every card only for a logon
+                // apply), so a trial interrupted on this one was still pending: never rolled back,
+                // and every apply to the card refused until a restart happened to open on it.
+                if recovery.has_pending() {
+                    let errors = recovery.revert();
+                    let text = if ok(&errors) {
+                        "Recovered an interrupted profile trial on this GPU.".to_string()
+                    } else {
+                        format!("Profile recovery failed on this GPU: {}", errors.join("; "))
+                    };
+                    shared.log(&text);
+                    shared.recovery_notice = Some(text);
+                }
+                shared.set_recovery(Some(recovery));
+            }
             Err(e) => {
                 shared.set_recovery(None);
                 shared.log(&format!("Recovery unavailable for the selected GPU: {}", e.message));
@@ -2328,6 +2338,15 @@ impl MainViewModel {
     pub fn reset(&mut self) {
         self.queue(Job::new("Resetting…", |sh: &Shared| {
             let result = sh.service.reset_to_defaults();
+            // The card is at stock now, and that is what a later failed trial must roll back to, not
+            // the profile confirmed before the reset. A journal that cannot record it is logged: the
+            // reset itself landed, and reporting it failed would leave the editor on the old values.
+            if result.is_ok()
+                && let Some(recovery) = sh.recovery().as_mut()
+                && let Err(e) = recovery.note_reset()
+            {
+                sh.log(&format!("Reset: the recovery journal could not record it: {}", e.message));
+            }
             Outcome(OutcomeKind::Reset { result, readback: Readback::gather(sh) })
         }));
     }
@@ -2368,6 +2387,17 @@ impl MainViewModel {
         } else if lever == XocLever::MEMORY_CLOCK {
             self.set(Field::MemoryLockMin, c.memory_lock_min_mhz);
             self.set(Field::MemoryLockMax, c.memory_lock_max_mhz);
+        } else if lever == XocLever::NVVDD_OCP || lever == XocLever::MSVDD_OCP {
+            // Disarmed writes the stock limit back (the one recorded on first sight): show that one,
+            // not the amps that were just taken off the card.
+            let stock = |seen: i32, caps: i32| (if seen > 0 { seen } else { caps }) / 1000;
+            let nvvdd = stock(self.shared.service.nvvdd_ocp_default_ma(), c.nvvdd_ocp_stock_milliamps);
+            let msvdd = stock(self.shared.service.msvdd_ocp_default_ma(), c.msvdd_ocp_stock_milliamps);
+            if lever == XocLever::NVVDD_OCP {
+                self.set(Field::NvvddOcpAmps, nvvdd);
+            } else {
+                self.set(Field::MsvddOcpAmps, msvdd);
+            }
         }
     }
 

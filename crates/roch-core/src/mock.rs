@@ -197,6 +197,15 @@ impl MockBackend {
     fn stock_mhz(i: i32) -> i32 {
         1500 + i * 150
     }
+
+    /// The highest clock the synthetic curve (edits included) reaches at or below `mv`; 0 for none.
+    pub fn curve_clock_at(&self, mv: i32) -> i32 {
+        (0..8)
+            .filter(|&i| mv > 0 && Self::stock_mv(i) <= mv)
+            .map(|i| Self::stock_mhz(i) + self.curve_delta_mhz[i as usize])
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 impl GpuBackend for MockBackend {
@@ -311,6 +320,11 @@ impl GpuBackend for MockBackend {
         }
         if self.lock_lo > 0 && self.load >= 5.0 {
             core_clock = core_clock.max(self.lock_lo as f64);
+        }
+        // A voltage cap holds the clock where the curve reaches the capped voltage.
+        let cap_clock = self.curve_clock_at(self.volt_lock_mv);
+        if cap_clock > 0 {
+            core_clock = core_clock.min(cap_clock as f64);
         }
         // Heat goes roughly with the square of the clock held down against the one the card wanted,
         // so a lower ceiling cools the simulated card (what the software temperature limit relies on).
@@ -445,10 +459,17 @@ impl GpuBackend for MockBackend {
         }
         self.lock_lo = min_mhz;
         self.lock_hi = max_mhz;
-        // As on an RTX 5070 Ti: the clock lock takes over from a voltage cap, and releasing it does
-        // not bring the cap back. Whoever writes the range has to put the cap back after it.
+        // As on an RTX 50: the clock range and the voltage cap are one driver lock, and the last
+        // write wins. The range takes over from a cap, and releasing it does not bring the cap back
+        // (RTX 5070 Ti: 950 mV cap, then a 180..3000 MHz range, ran 1020 mV at 3082 MHz). Whoever
+        // writes the range has to put the cap back after it.
         self.volt_lock_mv = 0;
         Ok(())
+    }
+
+    /// The clock the synthetic V/F curve reaches at the cap, as the NVIDIA backend looks it up.
+    fn voltage_cap_clock_mhz(&mut self, _gpu: usize, cap_mv: i32) -> i32 {
+        self.curve_clock_at(cap_mv)
     }
 
     fn set_memory_lock(&mut self, _gpu: usize, min_mhz: i32, max_mhz: i32) -> Result<()> {
@@ -518,6 +539,13 @@ impl GpuBackend for MockBackend {
     fn set_voltage_lock(&mut self, _gpu: usize, target_mv: i32) -> Result<()> {
         self.call("SetVoltageLock");
         self.volt_lock_mv = target_mv;
+        // The other half of the one lock: a cap replaces a clock range written before it (RTX 5060
+        // Ti: a 210..2400 MHz range under a 950 mV cap ran at 2760 MHz). Clearing the cap leaves a
+        // range alone, as a range without a cap holds on the card.
+        if target_mv > 0 {
+            self.lock_lo = 0;
+            self.lock_hi = 0;
+        }
         Ok(())
     }
 

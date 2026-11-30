@@ -21,8 +21,12 @@ mod imp {
     use std::sync::atomic::{AtomicIsize, Ordering};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree, WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, MUTEX_MODIFY_STATE, OpenEventW, OpenMutexW,
         SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
@@ -67,8 +71,8 @@ mod imp {
 
     pub fn ask_existing_to_show() {
         let name = wide(super::SHOW_EVENT_NAME);
-        // SAFETY: as above. Best effort: if the running copy is elevated and we are not, the event
-        // cannot be opened for modify, and this copy simply steps aside.
+        // SAFETY: as above. Best effort: an event made without the descriptor below (an older
+        // build) cannot be opened from a lower integrity, and then this copy simply steps aside.
         unsafe {
             let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
             if !h.is_null() {
@@ -78,10 +82,49 @@ mod imp {
         }
     }
 
+    /// Who may signal the show event: any signed-in user's process up to medium integrity, as well
+    /// as SYSTEM and administrators. The running copy is usually the elevated logon one, and an
+    /// elevated process's objects get its default DACL (administrators and SYSTEM) and a high
+    /// integrity label, so the double-click launch, which asks before it elevates and runs at
+    /// medium, could not open the event to signal it: the window stayed in the tray, in exactly the
+    /// case this event exists for. Signalling is all it allows (EVENT_MODIFY_STATE | SYNCHRONIZE),
+    /// and all a signal does is show the window.
+    const SHOW_EVENT_SDDL: &str = "D:(A;;0x100002;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;ME)";
+
+    /// The descriptor from [`SHOW_EVENT_SDDL`], to free with `LocalFree`; null if it would not parse.
+    pub(super) fn show_event_descriptor() -> PSECURITY_DESCRIPTOR {
+        let sddl = wide(SHOW_EVENT_SDDL);
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated; on success the descriptor is a LocalAlloc block we own.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 { std::ptr::null_mut() } else { descriptor }
+    }
+
     pub fn listen_for_show_requests(show: Box<dyn Fn() + Send>) {
         let name = wide(super::SHOW_EVENT_NAME);
-        // SAFETY: auto-reset event, never closed while the listener thread can wait on it.
-        let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+        let descriptor = show_event_descriptor();
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        // Without a descriptor (it would not parse), the default one: the event still works within
+        // one integrity level.
+        let security = if descriptor.is_null() { std::ptr::null() } else { &attributes as *const _ };
+        // SAFETY: auto-reset event, never closed while the listener thread can wait on it. The
+        // descriptor is copied into the object, so it is freed once the call returns.
+        let h = unsafe { CreateEventW(security, 0, 0, name.as_ptr()) };
+        if !descriptor.is_null() {
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW above.
+            unsafe { LocalFree(descriptor as _) };
+        }
         if h.is_null() {
             return;
         }
@@ -225,5 +268,17 @@ mod tests {
         UnixStream::connect(&path).unwrap().write_all(b"show").unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    /// The show event's descriptor parses, so a medium-integrity launch can signal an elevated copy.
+    #[test]
+    fn the_show_event_descriptor_parses() {
+        let descriptor = super::imp::show_event_descriptor();
+        assert!(!descriptor.is_null());
+        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(descriptor as _) };
     }
 }

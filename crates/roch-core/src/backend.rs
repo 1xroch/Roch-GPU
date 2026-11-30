@@ -119,10 +119,18 @@ pub trait GpuBackend: Send {
         Ok(())
     }
 
-    /// The graphics-clock ceiling the voltage cap is currently enforced through, in MHz; 0 when the
-    /// cap holds no clock lock. NVIDIA falls back to an NVML clock lock when the driver ignores its
-    /// voltage lock, and that is the same lock `set_clock_range` moves.
-    fn voltage_cap_clock_mhz(&self, _gpu: usize) -> i32 {
+    /// The highest graphics clock a voltage cap of `cap_mv` lets the core reach, in MHz, read from
+    /// the V/F curve as it is now: the ceiling a clock range has to carry to keep the cap when it is
+    /// written in the cap's place. 0 when the backend cannot tell, or a clock range never replaces
+    /// the cap (every backend but NVIDIA). Asked again whenever the curve may have moved, since a
+    /// clock worked out on an earlier curve can need more than `cap_mv` on this one.
+    ///
+    /// On NVIDIA the cap and the clock range share one driver lock, and whichever is written last is
+    /// the one in effect: an NVML clock cap (the fallback when the driver ignores its voltage lock) is
+    /// the very lock `set_clock_range` moves, and on an RTX 50 the NVAPI boost lock is replaced by a
+    /// range too. Measured on an RTX 5070 Ti under a 950 mV cap: an NVML range of 180..3000 MHz took
+    /// the card to 1020 mV and 3082 MHz.
+    fn voltage_cap_clock_mhz(&mut self, _gpu: usize, _cap_mv: i32) -> i32 {
         0
     }
 

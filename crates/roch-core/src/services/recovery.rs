@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -113,13 +112,9 @@ impl ProfileRecovery {
     }
 
     fn save(&mut self, next: State) -> Result<()> {
-        let temp = PathBuf::from(format!("{}.tmp", self.path.display()));
-        {
-            let mut file = fs::File::create(&temp)?;
-            file.write_all(next.to_json().as_bytes())?;
-            file.sync_all()?;
-        }
-        fs::rename(&temp, &self.path)?;
+        // A temp file of this writer's own: the window and a command-line `startup --enable` can
+        // write one card's journal at once.
+        super::profile_store::write_replacing(&self.path, next.to_json().as_bytes())?;
         super::profile_store::storage_root::restore_owner(&self.path);
         self.state = next;
         Ok(())
@@ -176,6 +171,19 @@ impl ProfileRecovery {
             }
         }
         errors
+    }
+
+    /// The card was reset to its driver defaults outside a trial: what it carries now is stock, not
+    /// the profile confirmed last. Without this, a trial that failed after a Reset rolled the card
+    /// back to that older profile, and so did crash recovery at the next launch. Approved startup
+    /// profiles are kept; they are separate, named choices.
+    pub fn note_reset(&mut self) -> Result<()> {
+        if self.state.last_confirmed.is_none() {
+            return Ok(());
+        }
+        let mut next = self.copy();
+        next.last_confirmed = None;
+        self.save(next)
     }
 
     pub fn approve_startup(&mut self, name: &str) -> Result<()> {
@@ -288,6 +296,30 @@ mod tests {
         assert!(text.contains("\"FanMode\":0"), "journal keeps numeric enums: {text}");
 
         assert!(ProfileRecovery::new(&dir, "gpu-b", &defaults, applier(log.clone(), 0)).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// After a Reset the card is at stock, and a failed trial goes back there, not to the profile
+    /// confirmed before it.
+    #[test]
+    fn a_reset_makes_stock_the_fallback() {
+        let dir = temp_dir("reset");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let defaults = TuningProfile { core_offset_mhz: 0, ..Default::default() };
+        let mut r = ProfileRecovery::new(&dir, "gpu-a", &defaults, applier(log.clone(), 999)).unwrap();
+        r.begin(&TuningProfile { core_offset_mhz: 30, ..Default::default() }).unwrap();
+        r.confirm().unwrap();
+        r.approve_startup("Slot 1").unwrap();
+        r.note_reset().unwrap();
+        assert!(r.last_confirmed().is_none());
+        assert!(r.startup_profile("Slot 1").is_some(), "approvals are kept");
+        r.begin(&TuningProfile { core_offset_mhz: 999, ..Default::default() }).unwrap();
+        assert!(r.revert().is_empty());
+        assert_eq!(*log.lock().unwrap(), vec![30, 999, 0], "rolled back to stock");
+        // It persists.
+        drop(r);
+        let r = ProfileRecovery::new(&dir, "gpu-a", &defaults, applier(log, 999)).unwrap();
+        assert!(r.last_confirmed().is_none());
         let _ = fs::remove_dir_all(dir);
     }
 

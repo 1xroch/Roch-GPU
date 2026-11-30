@@ -1035,6 +1035,27 @@ fn reset_restores_everything_and_reports_what_failed() {
     assert!(message.contains(&sysfs::setup_command("")), "{message}");
 }
 
+/// Reset puts Zero RPM back to the firmware's own setting. Through the fans' Auto it kept a user's
+/// "off", and forced it off again.
+#[test]
+fn reset_turns_zero_rpm_back_on() {
+    let (tree, _device) = rdna3("reset-zero");
+    let (mut b, sim) = backend(&tree);
+    b.set_fan_speed(0, -1, 60).unwrap();
+    b.set_zero_rpm(0, false).unwrap();
+    assert!(!b.read_tuning_state(0).unwrap().zero_rpm);
+    sim.0.lock().unwrap().log.clear();
+    b.reset_to_defaults(0).unwrap();
+    assert!(b.read_tuning_state(0).unwrap().zero_rpm, "{:?}", sim.log());
+    assert!(sim.log().iter().any(|l| l == "fan_zero_rpm_enable r"), "{:?}", sim.log());
+
+    // The fans' own Auto still keeps it off.
+    b.set_zero_rpm(0, false).unwrap();
+    b.set_fan_speed(0, -1, 60).unwrap();
+    b.set_fan_auto(0).unwrap();
+    assert!(!b.read_tuning_state(0).unwrap().zero_rpm);
+}
+
 #[test]
 fn a_refused_write_explains_itself_and_changes_nothing() {
     let (tree, device) = rdna3("refused");

@@ -401,6 +401,35 @@ impl AmdgpuBackend {
         rearm
     }
 
+    /// Fans back to the firmware's automatic control. `keep_zero_rpm_off`: a Zero RPM the user turned
+    /// off stays off (the fans' own Auto); Reset passes false and restores Zero RPM itself.
+    fn fans_to_auto(&mut self, gpu: usize, keep_zero_rpm_off: bool) -> Result<()> {
+        match self.fan_control(gpu) {
+            FanControl::Curve(table) if table.mode() == FanTableMode::Auto => Ok(()),
+            FanControl::Curve(_) => {
+                // The driver commits a restore itself on current firmware; the second write is for the
+                // ones that wait to be told.
+                let path = self.card(gpu)?.attr(FAN_CURVE_FILE);
+                self.write(&path, "r\n")?;
+                self.write(&path, "c\n")?;
+                // The restore's own commit does not carry Zero RPM, so the firmware may have put it
+                // back on; what the user set stays set.
+                if keep_zero_rpm_off && self.read_zero_rpm(gpu) == Some((false, true)) {
+                    self.force_zero_rpm_off(gpu)?;
+                }
+                Ok(())
+            }
+            FanControl::Pwm => {
+                let Some(enable) = self.card(gpu)?.hw("pwm1_enable") else { return Ok(()) };
+                if read_i64(&enable) == Some(2) {
+                    return Ok(());
+                }
+                self.write(&enable, "2\n")
+            }
+            FanControl::None => Ok(()),
+        }
+    }
+
     /// `ip_discovery` exists from Navi 1x on, so a card without it is an older one.
     fn graphics_core_major(&self, gpu: usize) -> Option<u32> {
         read_text(&self.card(gpu).ok()?.attr("ip_discovery/die/0/GC/0/major"))?.parse().ok()
@@ -1099,38 +1128,15 @@ impl GpuBackend for AmdgpuBackend {
 
     fn set_fan_auto(&mut self, gpu: usize) -> Result<()> {
         self.require_awake(gpu)?;
-        match self.fan_control(gpu) {
-            FanControl::Curve(table) if table.mode() == FanTableMode::Auto => Ok(()),
-            FanControl::Curve(_) => {
-                // The driver commits a restore itself on current firmware; the second write is for the
-                // ones that wait to be told.
-                let path = self.card(gpu)?.attr(FAN_CURVE_FILE);
-                self.write(&path, "r\n")?;
-                self.write(&path, "c\n")?;
-                // The restore's own commit does not carry Zero RPM, so the firmware may have put it
-                // back on; what the user set stays set.
-                if self.read_zero_rpm(gpu) == Some((false, true)) {
-                    self.force_zero_rpm_off(gpu)?;
-                }
-                Ok(())
-            }
-            FanControl::Pwm => {
-                let Some(enable) = self.card(gpu)?.hw("pwm1_enable") else { return Ok(()) };
-                if read_i64(&enable) == Some(2) {
-                    return Ok(());
-                }
-                self.write(&enable, "2\n")
-            }
-            FanControl::None => Ok(()),
-        }
+        self.fans_to_auto(gpu, true)
     }
 
     fn reset_to_defaults(&mut self, gpu: usize) -> Result<()> {
         self.require_awake(gpu)?;
         let mut errors = Vec::new();
         let card = self.card(gpu)?;
-        let (od_path, level_path, cap_path) =
-            (card.attr(OD_FILE), card.attr(PERFORMANCE_LEVEL_FILE), card.hw("power1_cap"));
+        let (od_path, level_path, cap_path, zero_rpm_path) =
+            (card.attr(OD_FILE), card.attr(PERFORMANCE_LEVEL_FILE), card.hw("power1_cap"), card.attr(ZERO_RPM_FILE));
         if od_path.exists()
             && let Err(e) = self.write(&od_path, "r\n").and_then(|()| self.write(&od_path, "c\n"))
         {
@@ -1142,7 +1148,15 @@ impl GpuBackend for AmdgpuBackend {
         {
             errors.push(e.message);
         }
-        if let Err(e) = self.set_fan_auto(gpu) {
+        // Back to auto without keeping Zero RPM off, then Zero RPM to the firmware's own setting. A
+        // reset that went through the fans' Auto kept a user's "off" and forced it off again, so Zero
+        // RPM was the one fan setting a Reset left changed, while the stock profile it reports says on.
+        if let Err(e) = self.fans_to_auto(gpu, false) {
+            errors.push(e.message);
+        }
+        if self.read_zero_rpm(gpu).is_some_and(|(_, movable)| movable)
+            && let Err(e) = self.write(&zero_rpm_path, "r\n").and_then(|()| self.write(&zero_rpm_path, "c\n"))
+        {
             errors.push(e.message);
         }
         if read_text(&level_path).is_some_and(|l| l != "auto")

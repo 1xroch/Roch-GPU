@@ -87,9 +87,9 @@ impl NvidiaBackend {
             if let Some(e) = nvml::reset_graphics_clocks(nvml_index) {
                 roch_core::bail!("Failed to release the clock range: {e}");
             }
-            self.locked_min_mhz = 0;
-            self.locked_max_mhz = 0;
-            self.lock_epoch = nvml::session_epoch();
+            let lock = self.clock_lock(gpu);
+            (lock.min_mhz, lock.max_mhz) = (0, 0);
+            lock.epoch = nvml::session_epoch();
             return Ok(());
         }
 
@@ -106,13 +106,13 @@ impl NvidiaBackend {
         if let Some(e) = nvml::lock_graphics_clocks(nvml_index, lo, hi) {
             roch_core::bail!("Failed to pin the clock to {lo}-{hi} MHz: {e}");
         }
-        self.locked_min_mhz = lo;
-        self.locked_max_mhz = hi;
-        self.lock_epoch = nvml::session_epoch();
+        let lock = self.clock_lock(gpu);
+        (lock.min_mhz, lock.max_mhz) = (lo, hi);
+        lock.epoch = nvml::session_epoch();
         // The voltage cap's NVML fallback writes the same lock. This one is explicit, so it wins; the
         // cap has the NVAPI boost lock to fall back on and will say so if it cannot use it.
-        self.nvml_clock_cap_mhz = 0;
-        self.nvml_cap_voltage_mv = 0;
+        lock.nvml_cap_mhz = 0;
+        lock.nvml_cap_voltage_mv = 0;
         Ok(())
     }
 
@@ -243,7 +243,7 @@ impl NvidiaBackend {
         }
         roch_core::bail!(
             "Failed to set power limit to {percent}% ({pcm} PCM) — the driver rejected every payload shape ({}). Run \
-             'gputuner-cli diag' and send the output.",
+             'RochGPU.exe diag' and send the output.",
             failures.join(", ")
         )
     }
@@ -287,7 +287,10 @@ impl NvidiaBackend {
         Ok(())
     }
 
-    /// `fan_index` -1 = every fan, else the cooler id (1-based on the fan-coolers family).
+    /// `fan_index` -1 = every fan, else the fan's 1-based position in the cooler list, as the trait
+    /// and the fan window number them. Matched by position, not by the driver's id: the fan-coolers
+    /// family numbers its coolers from 1, but the legacy cooler call from 0, so on a legacy card fan
+    /// 1 matched no cooler and fan 2's duty went to the first.
     pub(super) fn set_fan_speed_impl(&mut self, gpu: usize, fan_index: i32, percent: i32) -> Result<()> {
         let g = self.gpu(gpu)?;
         let wrap = |e: &NvError| format!("Failed to set fan speed to {percent}%: {}.", e.status_text());
@@ -298,8 +301,11 @@ impl NvidiaBackend {
         if coolers.is_empty() {
             roch_core::bail!("No controllable fans reported by NVAPI.");
         }
-        for c in coolers {
-            if fan_index >= 0 && c.cooler_id != fan_index {
+        if fan_index == 0 || fan_index > coolers.len() as i32 {
+            roch_core::bail!("This card reports {} fan(s); there is no fan {fan_index}.", coolers.len());
+        }
+        for (position, c) in coolers.into_iter().enumerate() {
+            if fan_index >= 0 && position as i32 + 1 != fan_index {
                 continue;
             }
             let hi = if c.default_max_level <= 0 { 100 } else { c.default_max_level };
@@ -374,8 +380,9 @@ impl NvidiaBackend {
         if caps.can_lock_memory_clock {
             let _ = nvml::reset_memory_clocks(self.nvml_index_for(gpu));
         }
-        self.nvml_clock_cap_mhz = 0;
-        self.nvml_cap_voltage_mv = 0;
+        let lock = self.clock_lock(gpu);
+        lock.nvml_cap_mhz = 0;
+        lock.nvml_cap_voltage_mv = 0;
         self.voltage_lock_mechanism = "none".into();
         // NVML is optional: only complain if it is actually there and still refused.
         if let Some(e) = nvml_err

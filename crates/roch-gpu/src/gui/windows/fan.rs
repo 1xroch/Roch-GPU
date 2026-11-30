@@ -197,7 +197,8 @@ impl FanWindow {
         let mut changed = false;
         ui.horizontal(|ui| {
             section_title(ui, "FIXED SPEED");
-            if count > 1 {
+            // A card whose fans take one duty together has nothing to untick.
+            if count > 1 && !vm.caps.fans_move_together {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if widgets::checkbox(ui, &mut linked, "Move together", true)
                         .on_hover_text("One slider drives them all. Untick to set each fan on its own.")
@@ -213,7 +214,7 @@ impl FanWindow {
             }
         });
         ui.add_space(2.0);
-        wrapped(ui, &fixed_note(count), p.text);
+        wrapped(ui, &fixed_note(count, vm.caps.fans_move_together), p.text);
         ui.add_space(6.0);
 
         for i in 0..count {
@@ -492,7 +493,7 @@ fn fixed_duties(vm: &MainViewModel, count: usize) -> (bool, Vec<i32>) {
     let (min, max) = vm.bounds(Field::FixedFan);
     let percent = vm.get(Field::FixedFan);
     let per_fan = vm.per_fan_percents();
-    let linked = per_fan.len() < 2;
+    let linked = per_fan.len() < 2 || vm.caps.fans_move_together;
     let duties = (0..count)
         .map(|i| {
             let duty = if linked { percent } else { per_fan.get(i).copied().unwrap_or(percent) };
@@ -503,8 +504,10 @@ fn fixed_duties(vm: &MainViewModel, count: usize) -> (bool, Vec<i32>) {
 }
 
 /// The line under FIXED SPEED.
-fn fixed_note(count: usize) -> String {
-    if count > 1 {
+fn fixed_note(count: usize, together: bool) -> String {
+    if count > 1 && together {
+        format!("This card reports {count} fans, driven together by one hardware fan curve.")
+    } else if count > 1 {
         format!("This card reports {count} fans, each addressed separately by the driver.")
     } else {
         "The driver exposes one shared fan speed control for this GPU.".into()
@@ -535,7 +538,7 @@ pub(crate) fn audit_initial(vm: &MainViewModel, sample: &GpuTelemetry) -> Vec<(S
     let (linked, duties) = fixed_duties(vm, count);
     let mut out = Vec::new();
     let mut put = |k: String, v: String| out.push((format!("fanwin.{k}"), v));
-    put("fixed_note".into(), fixed_note(count));
+    put("fixed_note".into(), fixed_note(count, vm.caps.fans_move_together));
     put("slider.min".into(), min.to_string());
     put("slider.max".into(), max.to_string());
     put("slider.step".into(), STEP.to_string());

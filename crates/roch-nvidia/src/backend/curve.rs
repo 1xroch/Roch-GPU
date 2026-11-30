@@ -168,12 +168,12 @@ impl NvidiaBackend {
 
         if target_mv <= 0 {
             let nvml_err = self.clear_nvml_clock_cap(gpu);
-            let recipe = if self.lock_recipe >= 0 { self.lock_recipe } else { 0 };
+            let recipe = self.clock_lock_of(gpu).lock_recipe.unwrap_or(0);
             // Not swallowed: the C# let a failed unlock propagate before the mechanism is cleared.
             self.try_write_boost_lock(g, 0, recipe)?;
             self.voltage_lock_mechanism = "none".into();
             if let Some(e) = nvml_err
-                && self.nvml_clock_cap_mhz > 0
+                && self.clock_lock_of(gpu).nvml_cap_mhz > 0
             {
                 return Err(GpuError::new(format!("Failed to release the clock cap: {e}")));
             }
@@ -181,14 +181,23 @@ impl NvidiaBackend {
         }
 
         // ---- 1. private boost lock, proved by read-back
-        if !self.prefer_nvml {
-            let recipes: Vec<i32> = if self.lock_recipe >= 0 { vec![self.lock_recipe] } else { vec![0, 1, 2, 3] };
+        let lock = self.clock_lock_of(gpu);
+        if !lock.prefer_nvml {
+            let recipes: Vec<i32> = match lock.lock_recipe {
+                Some(r) => vec![r],
+                None => vec![0, 1, 2, 3],
+            };
             for r in recipes {
                 if self.try_write_boost_lock(g, target_mv, r).is_err() {
                     continue;
                 }
                 if (read_boost_lock_mv(g) - target_mv).abs() <= 10 {
-                    self.lock_recipe = r;
+                    let lock = self.clock_lock(gpu);
+                    lock.lock_recipe = Some(r);
+                    // The boost lock and the NVML range are one driver lock and the last write wins
+                    // (RTX 5060 Ti: a 210..2400 MHz range under a 950 mV cap ran at 2760 MHz), so
+                    // the range is no longer on the card; remembered, it read back as live.
+                    (lock.min_mhz, lock.max_mhz) = (0, 0);
                     let _ = self.clear_nvml_clock_cap(gpu); // one mechanism at a time
                     self.voltage_lock_mechanism = format!("NVAPI boost lock (recipe {r})");
                     return Ok(());
@@ -206,11 +215,11 @@ impl NvidiaBackend {
         }
         // An explicit clock range owns the NVML lock; capping through it would silently move the
         // window the user set. The boost lock above is the cap's own mechanism.
-        if self.locked_min_mhz > 0 || self.locked_max_mhz > 0 {
+        if lock.min_mhz > 0 || lock.max_mhz > 0 {
             return Err(GpuError::new(format!(
                 "The driver ignored the {target_mv} mV voltage lock, and the clock cap it would fall back to is \
                  held by the {}-{} MHz clock range. Clear the range to cap by clock instead.",
-                self.locked_min_mhz, self.locked_max_mhz
+                lock.min_mhz, lock.max_mhz
             )));
         }
 
@@ -229,9 +238,10 @@ impl NvidiaBackend {
             )));
         }
 
-        self.nvml_clock_cap_mhz = mhz;
-        self.nvml_cap_voltage_mv = target_mv;
-        self.prefer_nvml = true; // don't re-probe four unverifiable NVAPI writes on every apply
+        let lock = self.clock_lock(gpu);
+        lock.nvml_cap_mhz = mhz;
+        lock.nvml_cap_voltage_mv = target_mv;
+        lock.prefer_nvml = true; // don't re-probe four unverifiable NVAPI writes on every apply
         // Only one lever should hold the cap, and this is the one that just proved it works.
         let _ = self.try_write_boost_lock(g, 0, 0);
         self.voltage_lock_mechanism = format!("NVML clock cap {mhz} MHz");
@@ -293,36 +303,57 @@ impl NvidiaBackend {
         }
     }
 
-    /// EnableOverclockedPStates, once per backend; errors ignored. A write: only from setters.
+    /// EnableOverclockedPStates, once per card; errors ignored. A write: only from setters.
     pub(super) fn enable_oc_pstates(&mut self, g: GpuHandle) {
-        if self.oc_enabled {
+        if self.oc_enabled.contains(&g) {
             return;
         }
-        self.oc_enabled = true;
+        self.oc_enabled.push(g);
         let _ = nvapi::enable_overclocked_pstates(g);
     }
 
     /// Release an NVML clock cap this process applied; `None` on success or when there was none.
     pub(super) fn clear_nvml_clock_cap(&mut self, gpu: usize) -> Option<String> {
-        if self.nvml_clock_cap_mhz <= 0 {
+        if self.clock_lock_of(gpu).nvml_cap_mhz <= 0 {
             return None;
         }
         let err = nvml::reset_graphics_clocks(self.nvml_index_for(gpu));
         if err.is_none() {
-            self.nvml_clock_cap_mhz = 0;
-            self.nvml_cap_voltage_mv = 0;
+            let lock = self.clock_lock(gpu);
+            lock.nvml_cap_mhz = 0;
+            lock.nvml_cap_voltage_mv = 0;
         }
         err
     }
 
-    /// Highest stock curve frequency at or below `mv`, in MHz. 0 if unknown.
+    /// Highest frequency the live V/F curve reaches at or below `mv`, in MHz. 0 if unknown.
+    ///
+    /// The live curve, not the stock one: it is the curve the card runs, core offset and edited
+    /// points included, so the clock it gives keeps the voltage at the cap. The stock curve, used
+    /// until now, left the offset out: a positive one gave a clock lower than the cap allows (the
+    /// offset given away), a negative one a clock that needs more voltage than the cap.
     pub(super) fn curve_frequency_at_mv(&mut self, gpu: usize, g: GpuHandle, mv: i32) -> i32 {
-        let Ok(base) = self.read_base_curve(gpu, g) else { return 0 };
+        let Ok(live) = self.read_effective_curve(gpu, g) else { return 0 };
         let limit = (mv as u32).wrapping_mul(1000);
-        base.iter()
+        live.iter()
             .filter(|p| p.voltage_uv > 0 && p.frequency_khz > 0 && p.voltage_uv <= limit)
             .map(|p| p.frequency_khz / 1000)
             .fold(0, i32::max)
+    }
+
+    /// The clock a cap of `cap_mv` holds the core to, in MHz: where the live curve reaches that
+    /// voltage; 0 when the curve cannot be read. What a clock range has to carry to keep the cap
+    /// when it is written in the cap's place, as on an RTX 50 the two are one driver lock and the
+    /// last write wins (RTX 5070 Ti, 950 mV cap: a 180..3000 MHz range ran 1020 mV at 3082 MHz, and
+    /// the cap written again after a 180..2880 MHz range held 945 mV at 2865 MHz). Read from the
+    /// curve every time, the NVML fallback's clock included: one worked out before a curve edit can
+    /// need more than `cap_mv` after it.
+    pub(super) fn voltage_cap_clock_mhz_impl(&mut self, gpu: usize, cap_mv: i32) -> i32 {
+        if cap_mv <= 0 {
+            return 0;
+        }
+        let Ok(g) = self.gpu(gpu) else { return 0 };
+        self.curve_frequency_at_mv(gpu, g, cap_mv).max(0)
     }
 
     /// The voltage the core is currently capped to, or 0 when uncapped. NVML exposes no getter for
@@ -333,7 +364,8 @@ impl NvidiaBackend {
         if mv > 0 {
             return mv;
         }
-        if self.nvml_clock_cap_mhz > 0 { self.nvml_cap_voltage_mv } else { 0 }
+        let lock = self.clock_lock_of(gpu);
+        if lock.nvml_cap_mhz > 0 { lock.nvml_cap_voltage_mv } else { 0 }
     }
 
     /// Whether any targeted point moved between `before` and a fresh read.

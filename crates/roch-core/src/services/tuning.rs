@@ -216,8 +216,10 @@ struct ThermalRun {
     limit_c: i32,
     /// The backend's `driver_reset_count` as of the last write.
     resets_seen: u64,
-    /// The voltage cap's own clock lock, `(mV, MHz)`, when the controller took over that lock: a
-    /// release puts the cap back.
+    /// The voltage cap on the card, `(mV, MHz)`: the cap and the clock its V/F point reaches (0 when
+    /// that could not be read). On NVIDIA the cap and the clock range are one driver lock, so while
+    /// the controller holds a ceiling the cap is not on the card as a lock of its own: it is carried
+    /// as the top of the ceiling, and a release puts it back.
     voltage_cap: Option<(i32, i32)>,
     /// `voltage_cap` has been looked for since the clock range was last written by someone else.
     voltage_cap_checked: bool,
@@ -239,6 +241,17 @@ impl ThermalRun {
 
     fn wants_samples(&self, gpu: usize) -> bool {
         self.gpu == Some(gpu) && self.limit_c > 0 && !self.ctl.is_stopped()
+    }
+
+    /// The voltage cap the held ceiling stands in for, in mV; 0 when not holding or no cap. The card
+    /// reads no cap of its own meanwhile, but the user's cap is still in force (as a clock bound) and
+    /// comes back with the release. Only with a clock to bound the ceiling by: without one the cap is
+    /// not in force during the hold, and saying it is would be untrue.
+    fn folded_cap_mv(&self) -> i32 {
+        match self.voltage_cap {
+            Some((mv, mhz)) if mv > 0 && mhz > 0 && self.ctl.is_holding() => mv,
+            _ => 0,
+        }
     }
 
     /// Someone else just wrote the clock range (an apply, the Clock Range lever, a new voltage cap,
@@ -275,7 +288,7 @@ impl ThermalRun {
 }
 
 /// The window the thermal controller works in: the card's lockable range, inside the user's own
-/// Clock Range when that lever is on the card, and under a voltage cap's clock lock it took over.
+/// Clock Range when that lever is on the card, and under the clock a voltage cap holds the core to.
 fn thermal_bounds(st: &EngineState, voltage_cap_mhz: i32) -> ThermalBounds {
     // The range written to the card, which is also there for one taken over from an earlier run.
     let user = st
@@ -286,16 +299,19 @@ fn thermal_bounds(st: &EngineState, voltage_cap_mhz: i32) -> ThermalBounds {
 }
 
 /// Put the clock back the way the user left it — their own range, or the driver's — then the voltage
-/// cap's clock lock if the controller had taken it over (`restore_voltage_cap`).
+/// cap the held ceiling stood in for (`restore_voltage_cap`; false when the caller is about to write
+/// a cap of its own). The cap goes last because it and the range are one lock on NVIDIA, and the
+/// last write is the one that holds, as an apply writes them.
 fn thermal_restore(drv: &mut Driver, gpu: usize, b: &ThermalBounds, restore_voltage_cap: bool) -> Result<()> {
     drv.backend.set_clock_range(gpu, b.restore.0, b.restore.1)?;
-    let cap = drv.thermal.voltage_cap.take();
     // The next hold looks for the cap again: it is back on the card now, and a hold that started
     // without it remembered would drop it for good (each hold after the first did).
     drv.thermal.voltage_cap_checked = false;
-    if restore_voltage_cap && let Some((mv, _)) = cap.filter(|(mv, _)| *mv > 0) {
+    if restore_voltage_cap && let Some((mv, _)) = drv.thermal.voltage_cap.filter(|(mv, _)| *mv > 0) {
+        // Kept until it lands: a release that fails here is tried again, and has to know the cap.
         drv.backend.set_voltage_lock(gpu, mv)?;
     }
+    drv.thermal.voltage_cap = None;
     Ok(())
 }
 
@@ -304,21 +320,25 @@ fn thermal_restore(drv: &mut Driver, gpu: usize, b: &ThermalBounds, restore_volt
 fn thermal_release_and_stop(drv: &mut Driver, st: &EngineState, gpu: usize, why: &str, logs: &mut Vec<String>) {
     if drv.thermal.ctl.is_holding() {
         let mhz = drv.thermal.voltage_cap.map(|(_, mhz)| mhz).unwrap_or(0);
+        // What the restore puts back, held as a bound or not.
+        let cap_mv = drv.thermal.voltage_cap.map_or(0, |(mv, _)| mv.max(0));
         let b = thermal_bounds(st, mhz);
         match thermal_restore(drv, gpu, &b, true) {
-            Ok(()) => logs.push(format!("Thermal limit: {why}; {}", released_to(&b))),
+            Ok(()) => logs.push(format!("Thermal limit: {why}; {}", released_to(&b, cap_mv))),
             Err(e) => logs.push(format!("Thermal limit: {why}, but the clock could not be released: {}", e.message)),
         }
     }
     drv.thermal.stop();
 }
 
-fn released_to(b: &ThermalBounds) -> String {
-    match b.restore {
+/// What a release put back. `cap_mv`: the voltage cap the ceiling stood in for, 0 for none.
+fn released_to(b: &ThermalBounds, cap_mv: i32) -> String {
+    let clock = match b.restore {
         (0, 0) => "core clock handed back to the driver".into(),
         (lo, 0) => format!("core clock back to your {lo} MHz clock range"),
         (lo, hi) => format!("core clock back to your {lo}-{hi} MHz clock range"),
-    }
+    };
+    if cap_mv > 0 { format!("{clock}, and the {cap_mv} mV voltage cap back on") } else { clock }
 }
 
 fn whole(c: f64) -> String {
@@ -715,12 +735,17 @@ fn add_clamp_notes(notes: &mut Vec<String>, caps: &GpuCapabilities, asked: &Tuni
         && applied.target_voltage_mv > 0
         && applied.target_voltage_mv < caps.stock_max_voltage_mv
     {
-        notes.push(format!(
-            "{NOTE_PREFIX} the {} mV voltage cap holds the core clock with a lock of its own, which replaces the \
-             clock range — the range is not in effect while a cap is set.",
-            applied.target_voltage_mv
-        ));
+        notes.push(cap_replaces_range_note(applied.target_voltage_mv));
     }
+}
+
+/// Said wherever a clock range is written beside a voltage cap: on NVIDIA the two are one driver
+/// lock, the cap goes on last so that it is not lost, and so the range is not what holds the card.
+fn cap_replaces_range_note(cap_mv: i32) -> String {
+    format!(
+        "{NOTE_PREFIX} the {cap_mv} mV voltage cap holds the core clock with a lock of its own, which replaces the \
+         clock range — the range is not in effect while a cap is set."
+    )
 }
 
 /// Write the gated (XOC) levers. Armed levers take the profile's value; a lever this service
@@ -927,8 +952,9 @@ fn write_fans(
         }
         FanMode::Fixed => {
             // Fewer than two duties is one duty for every fan: -1 is "all coolers", and a single
-            // entry addressed to cooler 1 would leave the rest wherever they were.
-            if per_fan.len() < 2 {
+            // entry addressed to cooler 1 would leave the rest wherever they were. So is a card whose
+            // fans only move together (a per-fan list from a profile saved on another card).
+            if per_fan.len() < 2 || caps.fans_move_together {
                 t.run("Fan fixed", drv.backend.set_fan_speed(gpu, -1, clamp_i32(percent, lo, hi)));
             } else {
                 // Cooler ids start at 1: the list position is the fan, the id is what the driver
@@ -974,15 +1000,26 @@ impl Inner {
 
     fn poll_foreground(&self) -> Result<()> {
         let gpu = self.gpu();
-        let t = lock(&self.driver).backend.read_telemetry(gpu)?;
-        {
-            let mut st = lock(&self.state);
-            st.latest = Some(t.clone());
-            st.note_voltage_observation(t.voltage_mv, t.gpu_load_percent);
-        }
-        self.history.add(t.clone());
+        let t = {
+            let mut drv = lock(&self.driver);
+            let t = drv.backend.read_telemetry(gpu)?;
+            // `select_gpu` moves the index under the driver lock, so checking it under the same lock
+            // settles which card this reading belongs to. A switch between reading the index and
+            // taking the lock otherwise filed the old card's sample as the new one's: shown, kept in
+            // its history, and fed into its observed voltage ceiling, which is saved by card name.
+            if self.gpu() != gpu {
+                return Ok(());
+            }
+            {
+                let mut st = lock(&self.state);
+                st.latest = Some(t.clone());
+                st.note_voltage_observation(t.voltage_mv, t.gpu_load_percent);
+            }
+            self.history.add(t.clone());
+            t
+        };
         self.run_fan_curve(gpu, &t);
-        self.run_soft_thermal(&t, true);
+        self.run_soft_thermal(gpu, &t, true);
         self.events.telemetry(&t);
         self.run_other_fan_curves(gpu);
         Ok(())
@@ -1005,7 +1042,7 @@ impl Inner {
         }
         let t = lock(&self.driver).backend.read_temperature_only(gpu)?;
         self.run_fan_curve(gpu, &t);
-        self.run_soft_thermal(&t, true);
+        self.run_soft_thermal(gpu, &t, true);
         Ok(())
     }
 
@@ -1022,10 +1059,9 @@ impl Inner {
         }
     }
 
-    /// One step of the software temperature limit. `gated`: the poll loop's call, held to one step
-    /// per [`THERMAL_PERIOD`].
-    fn run_soft_thermal(&self, t: &GpuTelemetry, gated: bool) {
-        let gpu = self.gpu();
+    /// One step of the software temperature limit, on a reading of `gpu`. `gated`: the poll loop's
+    /// call, held to one step per [`THERMAL_PERIOD`].
+    fn run_soft_thermal(&self, gpu: usize, t: &GpuTelemetry, gated: bool) {
         let mut logs = Vec::new();
         {
             let mut guard = lock(&self.driver);
@@ -1051,47 +1087,56 @@ impl Inner {
                 drv.thermal.clock_range_rewritten(false);
                 drv.thermal.last_tick = Some(Instant::now());
             }
-            // A voltage cap held through the same clock lock is a ceiling too: the controller works
-            // under it, and puts it back when it lets go.
-            // A cap held by the driver's own boost lock (no clock, mhz 0) is remembered too: writing
-            // the clock range drops it (seen on an RTX 5070 Ti), so it is written again after each
-            // ceiling and put back on release.
+            // The voltage cap on the card, and the clock it holds the core to. On NVIDIA the cap and
+            // the clock range are one driver lock and the last write wins, so a ceiling written
+            // while a cap is on replaces it. Writing the cap again after each ceiling (as this once
+            // did) replaced the ceiling instead: on an RTX 50 the "capped at N MHz" limit held
+            // nothing (an RTX 5060 Ti ran a 210..2400 MHz range under a 950 mV cap at 2760 MHz). So
+            // while the controller holds, the ceiling is the only lock on the card and carries the
+            // cap as its top (the clock the V/F curve reaches at the cap), and the release puts the
+            // cap back. Looked for again after every release and every write by someone else, so
+            // every hold keeps the cap, not just the first.
+            //
+            // The clock is worked out again on every look, from the curve as it is then: a curve
+            // edit or a new core offset moves where the cap voltage is reached, and a clock kept
+            // from the old curve let the ceiling climb past the cap. The voltage is the card's, or
+            // when it reads none (the ceiling has taken the lock, or a driver reset cleared it) the
+            // one remembered.
             if !drv.thermal.voltage_cap_checked {
                 drv.thermal.voltage_cap_checked = true;
-                let mhz = drv.backend.voltage_cap_clock_mhz(gpu);
-                let mv = drv.backend.read_voltage_lock_mv(gpu);
-                if mhz > 0 || mv > 0 {
-                    drv.thermal.voltage_cap = Some((mv, mhz));
-                }
+                let on_card = drv.backend.read_voltage_lock_mv(gpu);
+                let mv = if on_card > 0 { on_card } else { drv.thermal.voltage_cap.map_or(0, |(mv, _)| mv) };
+                drv.thermal.voltage_cap = (mv > 0).then(|| (mv, drv.backend.voltage_cap_clock_mhz(gpu, mv).max(0)));
+            }
+
+            // A hold starts from the clock the card is running; a background reading has none.
+            let mut clock = t.core_clock_mhz;
+            let engaging = drv.thermal.ctl.would_engage(limit, temp);
+            if engaging && (clock.is_nan() || clock < 1.0) {
+                clock = drv.backend.read_telemetry(gpu).map(|f| f.core_clock_mhz).unwrap_or(f64::NAN);
+            }
+            // A cap whose clock the curve would not give: the clock the card runs under it as the hold
+            // starts is at most that clock, so it bounds the ceiling instead (on the grid, rounded
+            // down). With neither, the ceiling is not bounded and the cap is not claimed as held.
+            if engaging
+                && let Some((mv, 0)) = drv.thermal.voltage_cap
+                && mv > 0
+                && clock.is_finite()
+                && clock >= soft_thermal::STEP_MHZ as f64
+            {
+                let mhz = clock as i32 / soft_thermal::STEP_MHZ * soft_thermal::STEP_MHZ;
+                drv.thermal.voltage_cap = Some((mv, mhz));
             }
 
             let mut st = lock(&self.state);
             let b = thermal_bounds(&st, drv.thermal.voltage_cap.map(|(_, mhz)| mhz).unwrap_or(0));
-            // A hold starts from the clock the card is running; a background reading has none.
-            let mut clock = t.core_clock_mhz;
-            if drv.thermal.ctl.would_engage(limit, temp) && (clock.is_nan() || clock < 1.0) {
-                clock = drv.backend.read_telemetry(gpu).map(|f| f.core_clock_mhz).unwrap_or(f64::NAN);
-            }
             let before = drv.thermal.ctl.ceiling_mhz();
+            // Before the step: a release forgets it.
+            let (cap_mv, cap_mhz) = drv.thermal.voltage_cap.filter(|(mv, _)| *mv > 0).unwrap_or((0, 0));
             let action = drv.thermal.ctl.step(limit, temp, clock, &b);
             let result = match action {
                 ThermalAction::None => None,
-                ThermalAction::Cap { min_mhz, max_mhz } => {
-                    let r = drv.backend.set_clock_range(gpu, min_mhz, max_mhz);
-                    // A boost-lock cap the range write just dropped goes back on. Its own failure is
-                    // reported apart: the ceiling landed, and counting it failed would back off.
-                    if r.is_ok()
-                        && let Some((mv, 0)) = drv.thermal.voltage_cap
-                        && mv > 0
-                        && let Err(e) = drv.backend.set_voltage_lock(gpu, mv)
-                    {
-                        logs.push(format!(
-                            "Thermal limit: the {mv} mV voltage cap could not be written again: {}",
-                            e.message
-                        ));
-                    }
-                    Some(r)
-                }
+                ThermalAction::Cap { min_mhz, max_mhz } => Some(drv.backend.set_clock_range(gpu, min_mhz, max_mhz)),
                 ThermalAction::Release { .. } => Some(thermal_restore(drv, gpu, &b, true)),
             };
             if let Some(r) = result {
@@ -1111,12 +1156,27 @@ impl Inner {
                                 } else {
                                     format!("Thermal limit: core capped at {max_mhz} MHz")
                                 });
+                                // The cap's own lock just gave way to the ceiling: say what holds it now.
+                                if before.is_none() && cap_mv > 0 {
+                                    logs.push(if cap_mhz > 0 {
+                                        format!(
+                                            "Thermal limit: the {cap_mv} mV voltage cap is held as part of the \
+                                             ceiling (never above {cap_mhz} MHz) until the limit lets go"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Thermal limit: the {cap_mv} mV voltage cap is off while the limit holds \
+                                             the clock (the clock it reaches could not be read); it goes back when \
+                                             the limit lets go"
+                                        )
+                                    });
+                                }
                             }
                             ThermalAction::Release { .. } => logs.push(format!(
                                 "Thermal limit: {} °C ≤ {} °C, {}",
                                 whole(temp),
                                 whole(limit as f64 - soft_thermal::HYSTERESIS_C),
-                                released_to(&b)
+                                released_to(&b, cap_mv)
                             )),
                             _ => {}
                         }
@@ -1354,6 +1414,17 @@ impl TuningService {
             st.applied = None;
             st.armed_on_card = XocLever::NONE;
             st.levers_written = TuningProfile::default();
+            // So were the figures seeded for it: the stock rail ceilings and OCP limits a disarmed
+            // lever or Reset writes back, and the voltage ceilings seen under load. Carried over, the
+            // new card was given the old one's (the observed ceilings only ever rise, so a seed for
+            // the new card could not even bring them down), and an observation under them was saved
+            // under the new card's name. The caller seeds the new card's own (AppSettings::seed_card).
+            st.observed_max_voltage_mv = 0;
+            st.observed_max_boosted_voltage_mv = 0;
+            st.nvvdd_default_max_mv = 0;
+            st.msvdd_default_max_mv = 0;
+            st.nvvdd_ocp_default_ma = 0;
+            st.msvdd_ocp_default_ma = 0;
             self.inner.history.clear();
             // Do not show the previous card's last reading while the first new sample is pending.
             st.latest = None;
@@ -1403,9 +1474,14 @@ impl TuningService {
         lock(&self.inner.driver).backend.read_tuning_state(gpu)
     }
 
+    /// The voltage cap in force on the selected card, in mV (0 = none, -1 = the backend cannot say).
+    /// While the software temperature limit holds a ceiling, a cap the ceiling stands in for is
+    /// reported: the card reads no lock of its own then, but the cap still holds the core.
     pub fn read_voltage_lock_mv(&self) -> i32 {
         let gpu = self.gpu();
-        lock(&self.inner.driver).backend.read_voltage_lock_mv(gpu)
+        let mut drv = lock(&self.inner.driver);
+        let folded = drv.thermal.folded_cap_mv();
+        if folded > 0 { folded } else { drv.backend.read_voltage_lock_mv(gpu) }
     }
 
     /// Curve-editor cap changes share the driver lock with full-profile writes.
@@ -1423,12 +1499,22 @@ impl TuningService {
         drv.thermal.clock_range_rewritten(true);
         drv.backend.set_voltage_lock(gpu, target_mv)?;
         let mut st = self.state();
+        // On NVIDIA the cap had replaced an armed Clock Range (one driver lock, last write wins), so
+        // clearing it left the clock unpinned while the lever still read as live: write the range
+        // that lever holds back.
+        let mut range = Ok(());
+        if target_mv <= 0 && st.caps.can_lock_clocks && st.armed_on_card.has(XocLever::CLOCK_RANGE) {
+            let (lo, hi) = (st.levers_written.clock_lock_min_mhz, st.levers_written.clock_lock_max_mhz);
+            if lo > 0 || hi > 0 {
+                range = drv.backend.set_clock_range(gpu, lo, hi);
+            }
+        }
         // Keep the applied profile describing the card, as an Apply does (0 = no cap).
         if let Some(ap) = st.applied.as_mut() {
             ap.target_voltage_mv = target_mv.max(0);
         }
         refresh_live_voltage_state(drv.backend.as_mut(), gpu, &mut st);
-        Ok(())
+        range
     }
 
     /// The profile currently applied to hardware (`None` = untouched since launch).
@@ -1499,7 +1585,7 @@ impl TuningService {
     /// One step of the software temperature limit on this reading, as the poll loop takes it
     /// (without its once-a-second pacing). For tests and tools; the poll loop calls it by itself.
     pub fn step_soft_thermal(&self, t: &GpuTelemetry) {
-        self.inner.run_soft_thermal(t, false);
+        self.inner.run_soft_thermal(self.gpu(), t, false);
     }
 
     // ------------------------------------------------------------------ voltage ceilings
@@ -1919,14 +2005,25 @@ impl TuningService {
                 a.run("Voltage boost (rail restore complete)", drv.backend.set_voltage_boost(gpu, restore_boost));
             }
         } else {
-            // Writing the core clock range replaces a voltage cap: on an RTX 5070 Ti the NVML clock
-            // lock took over from the 950 mV boost lock (1020 mV, 3082 MHz), and releasing the range
-            // left the cap gone. Apply writes the cap last for this reason; a lever must too.
+            // The core clock range and a voltage cap are one driver lock on NVIDIA, and the last write
+            // is the one in effect: on an RTX 5070 Ti an NVML range of 180..3000 MHz took over from a
+            // 950 mV cap (1020 mV, 3082 MHz) and releasing the range left the cap gone, while the cap
+            // written again after a 180..2880 MHz range brought it back (945 mV, 2865 MHz) and
+            // replaced the range. Apply writes the cap last for this reason, and says so when a range
+            // was asked for beside it; a lever does the same, so the cap is never silently lost.
             let recap = lever.has(XocLever::CLOCK_RANGE)
                 && st.caps.can_lock_clocks
                 && st.caps.voltage_style == VoltageControlStyle::Absolute;
-            let cap_mv = if recap { drv.backend.read_voltage_lock_mv(gpu) } else { 0 };
+            // While the software temperature limit holds a ceiling, the cap is carried by that
+            // ceiling and the card reads none: the one to put back is the one the ceiling stands for.
+            let cap_mv = match (recap, drv.thermal.folded_cap_mv()) {
+                (false, _) => 0,
+                (true, folded) if folded > 0 => folded,
+                (true, _) => drv.backend.read_voltage_lock_mv(gpu),
+            };
+            let errors_before = a.errors.len();
             write_xoc(drv.backend.as_mut(), gpu, st, &p, &mut a, lever, false);
+            let range_landed = a.errors.len() == errors_before;
             if cap_mv > 0 && a.run("Voltage cap", drv.backend.set_voltage_lock(gpu, cap_mv)) {
                 let got = drv.backend.read_voltage_lock_mv(gpu);
                 let mechanism = drv.backend.voltage_lock_mechanism();
@@ -1934,6 +2031,9 @@ impl TuningService {
                 st.voltage_lock_mechanism = mechanism;
                 if got >= 0 && (got - cap_mv).abs() > 10 {
                     a.errors.push(format!("Core voltage: asked for {cap_mv} mV, card reports {got} mV."));
+                }
+                if on && range_landed && (p.clock_lock_min_mhz > 0 || p.clock_lock_max_mhz > 0) {
+                    a.errors.push(cap_replaces_range_note(cap_mv));
                 }
             }
         }
@@ -1965,6 +2065,11 @@ impl TuningService {
             } else if lever == XocLever::MEMORY_CLOCK {
                 ap.memory_clock_lock_min_mhz = v(p.memory_clock_lock_min_mhz);
                 ap.memory_clock_lock_max_mhz = v(p.memory_clock_lock_max_mhz);
+            } else if lever == XocLever::NVVDD_OCP {
+                // Disarmed puts the stock limit back (write_xoc), which is what the profile's 0 means.
+                ap.nvvdd_ocp_milliamps = v(p.nvvdd_ocp_milliamps);
+            } else if lever == XocLever::MSVDD_OCP {
+                ap.msvdd_ocp_milliamps = v(p.msvdd_ocp_milliamps);
             }
         }
         // The NVVDD ceiling is one of the inputs to the boosted ceiling, so refresh.
@@ -2029,6 +2134,10 @@ impl TuningService {
         let gpu = self.gpu();
         let mut drv = lock(&self.inner.driver);
         drv.backend.set_vf_curve_targets(gpu, targets)?;
+        // The curve moved, so the clock a voltage cap reaches moved with it: the thermal limit works
+        // the cap's clock out again before its next step, and writes its ceiling again under it. The
+        // cap itself is kept: while a hold carries it the card reads none, and it must come back.
+        drv.thermal.clock_range_rewritten(false);
         self.state().manual_curve_active = !targets.is_empty();
         Ok(())
     }
@@ -2038,9 +2147,11 @@ impl TuningService {
         let gpu = self.gpu();
         let mut drv = lock(&self.inner.driver);
         let holding = drv.thermal.ctl.is_holding();
+        let folded_cap = drv.thermal.folded_cap_mv();
         let b = drv.backend.as_mut();
         let mut s = b.read_tuning_state(gpu)?;
-        let lk = b.read_voltage_lock_mv(gpu);
+        // Nor is the cap gone while the ceiling stands in for it: show the user's cap.
+        let lk = if folded_cap > 0 { folded_cap } else { b.read_voltage_lock_mv(gpu) };
         let st = self.state();
         let c = &st.caps;
         // A ceiling the thermal limit is holding is not the user's clock range: show theirs.

@@ -20,7 +20,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use roch_core::services::startup_task;
-use roch_core::services::{AppSettings, ProfileRecovery, ProfileStore, ServiceEvent, TuningService};
+use roch_core::services::{ProfileRecovery, ProfileStore, ServiceEvent, TuningService};
 use roch_core::{FanMode, GpuError, GpuTelemetry, NOTE_PREFIX, TuningProfile, VoltageControlStyle, XocLever};
 
 use crate::{backends, console};
@@ -148,6 +148,14 @@ fn dispatch(
         "reset" => {
             start(&svc, &store, gpu)?;
             svc.reset_to_defaults()?;
+            // What the card carries now is stock, which is what a failed trial should go back to,
+            // not the profile confirmed before the reset. A journal that cannot be opened is the
+            // window's to report.
+            if let Ok(mut recovery) = ProfileRecovery::for_selected(store.root_directory(), &svc)
+                && let Err(e) = recovery.note_reset()
+            {
+                outln!(out, "{NOTE_PREFIX} the recovery journal could not record the reset: {}", e.message);
+            }
             outln!(out, "Reset to defaults.");
             Ok(0)
         }
@@ -179,45 +187,17 @@ fn initialize(svc: &TuningService, gpu: usize) -> CliResult<()> {
 
 /// Every command that reasons about voltage needs the ceilings an earlier run measured; without
 /// them an undervolt offset is taken from the V/F table's top rather than from where this card
-/// actually runs, which can be tens of millivolts out.
+/// actually runs, which can be tens of millivolts out. Every command that writes needs the stock
+/// rail ceilings and OCP limits too: without the OCP ones, `reset` and an apply that left an OCP
+/// lever disarmed had no stock limit to write back and left the card's as it was.
 fn start(svc: &TuningService, store: &ProfileStore, gpu: usize) -> CliResult<()> {
     initialize(svc, gpu)?;
     crate::trace!("cli: service initialised");
     let mut s = store.load_settings();
-    let name = svc.device().name;
-    seed_observed(svc, &s, &name);
-    if seed_rail_defaults(svc, &mut s, &name) {
+    if s.seed_card(svc) {
         store.save_settings(&s)?;
     }
     Ok(())
-}
-
-fn seed_observed(svc: &TuningService, s: &AppSettings, name: &str) {
-    if let Some(&seen) = s.observed_max_voltage_by_gpu.get(name) {
-        svc.seed_observed_max_voltage(seen);
-    }
-    if let Some(&seen) = s.observed_max_boosted_voltage_by_gpu.get(name) {
-        svc.seed_observed_max_boosted_voltage(seen);
-    }
-}
-
-/// Carry the rail ceilings forward, recording them the first time a GPU is seen. Returns true
-/// when something was recorded and the settings need saving.
-pub fn seed_rail_defaults(svc: &TuningService, s: &mut AppSettings, gpu_name: &str) -> bool {
-    let c = svc.capabilities();
-    let mut dirty = false;
-    if c.can_set_voltage_rail && !s.nvvdd_default_max_by_gpu.contains_key(gpu_name) && c.voltage_rail_stock_max_mv > 0 {
-        s.nvvdd_default_max_by_gpu.insert(gpu_name.to_string(), c.voltage_rail_stock_max_mv);
-        dirty = true;
-    }
-    if c.can_set_msvdd_rail && !s.msvdd_default_max_by_gpu.contains_key(gpu_name) && c.msvdd_rail_stock_max_mv > 0 {
-        s.msvdd_default_max_by_gpu.insert(gpu_name.to_string(), c.msvdd_rail_stock_max_mv);
-        dirty = true;
-    }
-    let nv = s.nvvdd_default_max_by_gpu.get(gpu_name).copied().unwrap_or(0);
-    let ms = s.msvdd_default_max_by_gpu.get(gpu_name).copied().unwrap_or(0);
-    svc.seed_rail_defaults(nv, ms);
-    dirty
 }
 
 fn range_or(can: bool, text: impl FnOnce() -> String) -> String {
@@ -517,9 +497,8 @@ fn monitor(svc: &TuningService, store: &ProfileStore, o: &Opts, out: &mut dyn Wr
 
     // The stock-ceiling estimate is only fed while something is polling, and the GUI's monitor is
     // usually closed. Carrying it through the same store the GUI uses means a load run from here
-    // teaches both front-ends what the card really tops out at.
+    // teaches both front-ends what the card really tops out at. `start` seeded what is known.
     let gpu_name = svc.device().name;
-    seed_observed(svc, &store.load_settings(), &gpu_name);
     let mut recorded = svc.observed_max_voltage_mv();
     let mut recorded_boost = svc.observed_max_boosted_voltage_mv();
 
@@ -692,15 +671,18 @@ pub fn build_apply_profile(
         }
     }
     // Amps on the command line, milliamps in the profile: the unit the window offers, because the
-    // card quotes these figures in whole amps.
+    // card quotes these figures in whole amps. A figure too large for milliamps is not a number this
+    // flag takes: wrapped, --nvvdd-ocp 3000000 became a negative limit, which the apply then quietly
+    // swapped for the stock one.
+    let amps = |v: &str| int(v)?.checked_mul(1000).ok_or(CliError::BadNumber);
     if let Some(v) = o.get("nvvdd-ocp") {
-        p.nvvdd_ocp_milliamps = int(v)?.wrapping_mul(1000);
+        p.nvvdd_ocp_milliamps = amps(v)?;
         if !caps.can_set_ocp {
             notes.push(format!("{NOTE_PREFIX} this card exposes no OCP limits — {v} A ignored."));
         }
     }
     if let Some(v) = o.get("msvdd-ocp") {
-        p.msvdd_ocp_milliamps = int(v)?.wrapping_mul(1000);
+        p.msvdd_ocp_milliamps = amps(v)?;
         if !caps.can_set_ocp {
             notes.push(format!("{NOTE_PREFIX} this card exposes no OCP limits — {v} A ignored."));
         }
@@ -838,6 +820,13 @@ fn startup(
     }
     if let Some(prof) = o.get("enable") {
         let exe = std::env::current_exe().map_err(|e| GpuError::context("cannot resolve own path", e))?;
+        // Confirmed first, registered after: registered first, a missing profile or one no card
+        // confirmed still left a logon task behind, pointing at a profile no card would run.
+        let (code, confirmed) = confirm_for_startup(svc, store, prof, o.get("gpu"), out, err)?;
+        if confirmed == 0 {
+            outln!(err, "No card confirmed '{prof}', so no startup task was registered.");
+            return Ok(code.max(1));
+        }
         if cfg!(windows) {
             startup_task::register(&exe.with_extension("exe").to_string_lossy(), prof)?;
             outln!(out, "Startup task registered: apply '{prof}' at logon (elevated).");
@@ -845,7 +834,7 @@ fn startup(
             startup_task::register(&exe.to_string_lossy(), prof)?;
             outln!(out, "Startup entry registered: apply '{prof}' at logon.");
         }
-        return confirm_for_startup(svc, store, prof, o.get("gpu"), out, err);
+        return Ok(code);
     }
     outln!(err, "use --enable <profile> | --disable | --status");
     Ok(2)
@@ -854,7 +843,8 @@ fn startup(
 /// What ticking Startup in the window does, for every card (or the one `--gpu` names): apply the
 /// saved profile as a journalled trial, and approve the confirmed result to run at logon. A card
 /// only runs a startup profile its own journal approved, so on a machine with two cards both need
-/// this; one whose trial fails is left as it was and reported.
+/// this; one whose trial fails is left as it was and reported. Returns the exit code and how many
+/// cards confirmed it.
 fn confirm_for_startup(
     svc: &std::sync::Arc<TuningService>,
     store: &ProfileStore,
@@ -862,10 +852,10 @@ fn confirm_for_startup(
     only: Option<&str>,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> CliResult<i32> {
+) -> CliResult<(i32, usize)> {
     let Some(profile) = store.load(name)? else {
         outln!(err, "Profile '{name}' not found in {}", store.profiles_directory().display());
-        return Ok(2);
+        return Ok((2, 0));
     };
     svc.initialize_preferred(0)?;
     let count = svc.devices().len();
@@ -877,6 +867,7 @@ fn confirm_for_startup(
         None => (0..count).collect(),
     };
     let mut failed = false;
+    let mut confirmed = 0;
     for index in cards {
         start(svc, store, index)?;
         let device = svc.device();
@@ -906,9 +897,10 @@ fn confirm_for_startup(
             continue;
         }
         recovery.approve_startup(name)?;
+        confirmed += 1;
         outln!(out, "{card}: '{name}' applied and confirmed to run at logon.");
     }
-    Ok(i32::from(failed))
+    Ok((i32::from(failed), confirmed))
 }
 
 // ------------------------------------------------------------------ domains (NVIDIA only)
@@ -1192,6 +1184,35 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run_with(&args(line), Some(store.to_path_buf()), &mut out, &mut err);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    /// `startup --enable` registers only what a card confirmed, so this is what it asks first. A
+    /// missing profile confirms nowhere (it used to be registered anyway).
+    #[test]
+    fn startup_confirmation_counts_the_cards_that_confirmed() {
+        let dir = temp_store("startup-confirm");
+        let store = ProfileStore::new(Some(dir.clone())).unwrap();
+        let svc = std::sync::Arc::new(TuningService::new(backends::mock_variant(Some(backends::MOCK_MULTI))));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = confirm_for_startup(&svc, &store, "Missing", None, &mut out, &mut err);
+        assert!(matches!(r, Ok((2, 0))), "{}", String::from_utf8_lossy(&err));
+
+        store
+            .save(&mut TuningProfile { name: "Slot 1".into(), power_limit_percent: 90, ..Default::default() })
+            .unwrap();
+        let r = confirm_for_startup(&svc, &store, "Slot 1", None, &mut out, &mut err);
+        assert!(matches!(r, Ok((0, 2))), "{}", String::from_utf8_lossy(&err));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An OCP figure too large for milliamps is refused, not wrapped into a negative limit.
+    #[test]
+    fn an_ocp_figure_that_overflows_is_not_a_number() {
+        let store = temp_store("ocp-overflow");
+        let (code, _, err) = run_mock("apply --mock --nvvdd-ocp 3000000", &store);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains("not a number"), "{err}");
+        let _ = std::fs::remove_dir_all(store);
     }
 
     #[test]

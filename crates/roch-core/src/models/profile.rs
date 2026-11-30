@@ -316,13 +316,20 @@ impl TuningProfile {
     /// the card they were read from. Offsets carry between cards of one vendor, but not to another:
     /// an RTX profile's core 0 and undervolt -90 clamped to a 500 MHz cap and 700 mV on a 7900 XT.
     /// Profiles that record no GPU (older builds) are allowed, as before.
+    ///
+    /// Between two different AMD cards nothing is known to carry either: the same overdrive ids are
+    /// an absolute limit on RDNA 3 and an offset on RDNA 4, and a profile does not record which its
+    /// own card used. Judged by the target alone, an RX 7900 XT's 2835 MHz maximum clock went to an
+    /// RDNA 4 card as a +2835 MHz offset and was clamped to +1000.
     pub fn foreign_owner(&self, caps: &GpuCapabilities, device_name: &str) -> Option<&str> {
         let owner = self.gpu_name.as_deref().filter(|n| !n.is_empty() && *n != device_name)?;
         let card_specific = caps.voltage_style == VoltageControlStyle::Percent
             || caps.core_clock_is_absolute
             || caps.voltage_offset_is_absolute;
-        let other_vendor = matches!((gpu_vendor(owner), gpu_vendor(device_name)), (Some(a), Some(b)) if a != b);
-        (card_specific || other_vendor).then_some(owner)
+        let from = gpu_vendor(owner);
+        let other_vendor = matches!((from, gpu_vendor(device_name)), (Some(a), Some(b)) if a != b);
+        let units_unknown = from == Some("amd");
+        (card_specific || other_vendor || units_unknown).then_some(owner)
     }
 
     /// Clamp every value into the ranges the driver reports.

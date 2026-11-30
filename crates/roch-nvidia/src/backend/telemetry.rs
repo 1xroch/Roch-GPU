@@ -52,12 +52,11 @@ impl NvidiaBackend {
     /// reporting a range nothing is holding.
     pub(super) fn forget_lock_across_driver_reset(&mut self) {
         let epoch = nvml::session_epoch();
-        if epoch == self.lock_epoch {
-            return;
+        // A driver reset is every card's: each one's window is gone.
+        for lock in self.clock_locks.values_mut().filter(|l| l.epoch != epoch) {
+            lock.epoch = epoch;
+            (lock.min_mhz, lock.max_mhz) = (0, 0);
         }
-        self.lock_epoch = epoch;
-        self.locked_min_mhz = 0;
-        self.locked_max_mhz = 0;
     }
 
     /// RTX 50's hot spot, which no driver call reports: read from its register
@@ -200,7 +199,8 @@ impl NvidiaBackend {
 
         let memory = nvapi::memory_info(g).ok();
         let mem_used = memory
-            .map(|m| m.available_dedicated_kb.wrapping_sub(m.current_available_dedicated_kb) as f64 / 1024.0)
+            // Saturating: a sample whose free figure reads above the total wrapped to some 4 TB used.
+            .map(|m| m.available_dedicated_kb.saturating_sub(m.current_available_dedicated_kb) as f64 / 1024.0)
             .unwrap_or(0.0);
 
         let (mut fan_pcts, mut fan_rpms) = (Vec::new(), Vec::new());
@@ -341,8 +341,8 @@ impl NvidiaBackend {
             video_offset_mhz: video,
             nvvdd_ocp_milliamps: ocp_now(g, private::OCP_SLOT_NVVDD),
             msvdd_ocp_milliamps: ocp_now(g, private::OCP_SLOT_MSVDD),
-            locked_clock_min_mhz: self.locked_min_mhz,
-            locked_clock_max_mhz: self.locked_max_mhz,
+            locked_clock_min_mhz: self.clock_lock_of(gpu).min_mhz,
+            locked_clock_max_mhz: self.clock_lock_of(gpu).max_mhz,
             power_limit_percent: power,
             temp_limit_c: temp,
             voltage_boost_percent: volt_boost,

@@ -756,6 +756,9 @@ fn probe_card(api: &Igcl, h: CtlHandle, props: &Buf, index: usize) -> R<(GpuDevi
         can_read_hardware_fan_curve: true,
         fan_curve_points: clamp_i32(fan_points, 0, 32),
         fan_count: fans.len() as i32,
+        // One hardware curve drives every fan (see set_fan_speed): offered a duty per fan, a card
+        // with two refused each of them.
+        fans_move_together: true,
         fan_curve_min_temp_c: 25,
         fan_curve_max_temp_c: 100,
         ..GpuCapabilities::default()

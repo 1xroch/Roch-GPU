@@ -2,7 +2,7 @@
 //! controller driving a card that heats and cools with its clock, and every path that has to put the
 //! clock back.
 
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -22,6 +22,8 @@ struct Probe {
     resets: Arc<AtomicU64>,
     voltage_cap_mhz: Arc<AtomicI32>,
     voltage_locks: Arc<Mutex<Vec<i32>>>,
+    /// The V/F curve cannot be read, so no clock is known for a voltage cap.
+    no_curve: Arc<AtomicBool>,
 }
 
 impl Probe {
@@ -31,6 +33,7 @@ impl Probe {
             resets: Arc::default(),
             voltage_cap_mhz: Arc::default(),
             voltage_locks: Arc::default(),
+            no_curve: Arc::default(),
         }
     }
     fn m<R>(&self, f: impl FnOnce(&mut MockBackend) -> R) -> R {
@@ -103,11 +106,24 @@ impl GpuBackend for Shared {
         self.p.voltage_cap_mhz.store(0, Ordering::SeqCst);
         self.p.m(|m| m.set_clock_range(gpu, lo, hi))
     }
-    fn voltage_cap_clock_mhz(&self, _gpu: usize) -> i32 {
-        self.p.voltage_cap_mhz.load(Ordering::SeqCst)
+    /// An NVML clock cap when one is set, else the cap's clock on the mock's curve.
+    fn voltage_cap_clock_mhz(&mut self, gpu: usize, cap_mv: i32) -> i32 {
+        if self.p.no_curve.load(Ordering::SeqCst) {
+            return 0;
+        }
+        match self.p.voltage_cap_mhz.load(Ordering::SeqCst) {
+            0 => self.p.m(|m| m.voltage_cap_clock_mhz(gpu, cap_mv)),
+            nvml => nvml,
+        }
     }
     fn driver_reset_count(&self) -> u64 {
         self.p.resets.load(Ordering::SeqCst)
+    }
+    fn read_vf_curve(&mut self, gpu: usize) -> Result<Vec<VfCurveSample>> {
+        self.p.m(|m| m.read_vf_curve(gpu))
+    }
+    fn set_vf_curve_targets(&mut self, gpu: usize, targets: &[VfCurveSample]) -> Result<()> {
+        self.p.m(|m| m.set_vf_curve_targets(gpu, targets))
     }
     fn set_fan_speed(&mut self, gpu: usize, fan: i32, pct: i32) -> Result<()> {
         self.p.m(|m| m.set_fan_speed(gpu, fan, pct))
@@ -510,20 +526,46 @@ fn a_refused_gpu_switch_keeps_the_limit_running() {
     assert_eq!(p.range(), held);
 }
 
+/// A 950 mV cap the driver holds itself, through its boost lock. On an RTX 50 the boost lock and the
+/// clock range are one lock and the last write wins: the controller used to write the cap again
+/// after each ceiling, which took the ceiling straight off the card (RTX 5060 Ti: a 210..2400 MHz
+/// range under a 950 mV cap ran at 2760 MHz), so the limit held nothing while it logged "capped".
+/// Now the ceiling is the only lock while the limit holds, with the cap carried as its top (the
+/// clock the curve reaches at 950 mV), and the release puts the cap back.
 #[test]
-fn a_boost_lock_voltage_cap_survives_the_ceiling() {
+fn under_a_boost_lock_cap_the_ceiling_is_the_only_lock() {
     let (svc, p) = rig();
-    // A 950 mV cap the driver holds itself (its boost lock, no clock lock behind it). Writing the
-    // clock range drops it, as on an RTX 5070 Ti, so the controller has to put it back each time.
+    let rx = svc.subscribe();
     svc.apply(&TuningProfile { target_voltage_mv: 950, ..limit(60) });
-    assert_eq!(svc.read_voltage_lock_mv(), 950);
+    assert_eq!(p.m(|m| m.read_voltage_lock_mv(0)), 950);
+    let cap_clock = p.m(|m| m.curve_clock_at(950));
+    assert_eq!(cap_clock, 2250, "the simulated curve's clock at 950 mV");
+
     until_holding(&svc, &p);
-    assert_eq!(svc.read_voltage_lock_mv(), 950, "written again after the ceiling");
-    ticks(&svc, &p, 30);
-    assert_eq!(svc.read_voltage_lock_mv(), 950, "and after every move of it");
+    let mut temps = Vec::new();
+    for _ in 0..200 {
+        temps.push(tick(&svc, &p));
+        let s = svc.soft_thermal_status();
+        assert!(s.active, "{s:?}");
+        assert_eq!(p.range(), (0, s.ceiling_mhz), "the ceiling is on the card, not replaced");
+        assert!(s.ceiling_mhz <= cap_clock, "never above the cap's clock: {s:?}");
+        assert_eq!(p.m(|m| m.read_voltage_lock_mv(0)), 0, "no second lock written over it");
+    }
+    let hottest = temps[100..].iter().cloned().fold(f64::MIN, f64::max);
+    assert!(hottest <= 61.0, "held at the limit, saw {hottest}");
+    // The cap is still the user's, and is shown as such.
+    assert_eq!(svc.read_voltage_lock_mv(), 950);
+    assert_eq!(svc.read_current_as_profile().unwrap().target_voltage_mv, 950);
+    let log = logs(&rx);
+    assert!(
+        log.iter().any(|m| m.contains("950 mV voltage cap is held as part of the ceiling (never above 2250 MHz")),
+        "{log:?}"
+    );
+
     svc.release_soft_thermal_limit();
     assert_eq!(p.range(), (0, 0));
-    assert_eq!(svc.read_voltage_lock_mv(), 950, "and after the release");
+    assert_eq!(p.m(|m| m.read_voltage_lock_mv(0)), 950, "the release puts the cap back");
+    assert!(logs(&rx).iter().any(|m| m.ends_with("and the 950 mV voltage cap back on")));
 }
 
 #[test]
@@ -533,7 +575,10 @@ fn the_cap_survives_every_hold_not_just_the_first() {
     for round in 0..3 {
         p.m(|m| m.fixed_load = Some(100.0));
         until_holding(&svc, &p);
-        assert_eq!(svc.read_voltage_lock_mv(), 950, "hold {round}: the cap is written back after the ceiling");
+        let s = svc.soft_thermal_status();
+        assert!(s.ceiling_mhz <= 2250, "hold {round}: the cap is the ceiling's top: {s:?}");
+        assert_eq!(p.range(), (0, s.ceiling_mhz), "hold {round}: the ceiling is the lock on the card");
+        assert_eq!(svc.read_voltage_lock_mv(), 950, "hold {round}: still the user's cap");
         // Cool off until the controller lets go mid-run.
         p.m(|m| m.fixed_load = Some(10.0));
         for _ in 0..300 {
@@ -541,8 +586,107 @@ fn the_cap_survives_every_hold_not_just_the_first() {
             if !svc.soft_thermal_status().active {
                 break;
             }
+            assert!(p.range().1 <= 2250, "hold {round}: climbing back, never past the cap's clock");
         }
         assert!(!svc.soft_thermal_status().active, "hold {round} let go");
-        assert_eq!(svc.read_voltage_lock_mv(), 950, "release {round}: the cap is put back");
+        assert_eq!(p.range(), (0, 0));
+        assert_eq!(p.m(|m| m.read_voltage_lock_mv(0)), 950, "release {round}: the cap is put back");
     }
+}
+
+/// A Clock Range armed while the limit holds a ceiling that carries the cap: the cap is written back
+/// after the range, so it is not lost, and the user is told the range is not what holds the card.
+#[test]
+fn arming_a_range_while_the_cap_is_folded_keeps_the_cap() {
+    let (svc, p) = rig();
+    svc.apply(&TuningProfile { target_voltage_mv: 950, ..limit(60) });
+    until_holding(&svc, &p);
+    assert_eq!(p.m(|m| m.read_voltage_lock_mv(0)), 0, "folded into the ceiling");
+    let user = TuningProfile { clock_lock_min_mhz: 1600, clock_lock_max_mhz: 2200, ..limit(60) };
+    let errs = svc.set_xoc_lever(&user, XocLever::CLOCK_RANGE, true);
+    assert!(only_notes(&errs), "{errs:?}");
+    assert!(errs.iter().any(|e| e.contains("950 mV voltage cap") && e.contains("replaces the clock range")));
+    assert_eq!(p.m(|m| m.read_voltage_lock_mv(0)), 950, "the cap is back on the card");
+    // The next step folds it again, inside the new range.
+    tick(&svc, &p);
+    let (lo, hi) = p.range();
+    assert_eq!(lo, 1600);
+    assert!(hi <= 2200, "{hi}");
+    assert_eq!(svc.read_voltage_lock_mv(), 950);
+}
+
+/// The curve the cap's clock was read from, lowered by `by` MHz up to and including the 950 mV point
+/// (the mock's points 0..=5), so the cap is reached at 2250 - `by`.
+fn lowered_curve(svc: &TuningService, by: i32) -> Vec<VfCurveSample> {
+    let mut points = svc.read_vf_curve().unwrap();
+    for p in points.iter_mut().filter(|p| p.voltage_mv <= 950) {
+        p.live_mhz = p.stock_mhz - by;
+    }
+    points
+}
+
+/// A curve edit moves the clock the cap voltage is reached at. Kept from the old curve, the held
+/// ceiling could climb back past it, over 950 mV, while the cap still read as held. Worked out
+/// again, the ceiling follows the new curve down; after a driver reset too, when the card reads no
+/// cap at all and only the remembered voltage is left.
+#[test]
+fn the_caps_clock_follows_the_curve_through_an_edit_and_a_driver_reset() {
+    let (svc, p) = rig();
+    svc.apply(&TuningProfile { target_voltage_mv: 950, ..limit(60) });
+    until_holding(&svc, &p);
+    assert!(svc.soft_thermal_status().ceiling_mhz <= 2250);
+
+    // Through the curve editor.
+    svc.set_vf_curve_targets(&lowered_curve(&svc, 300)).unwrap();
+    tick(&svc, &p);
+    let s = svc.soft_thermal_status();
+    assert!(s.active && s.ceiling_mhz <= 1950, "under the new curve's clock: {s:?}");
+    assert_eq!(p.range(), (0, s.ceiling_mhz));
+    p.m(|m| m.fixed_load = Some(10.0));
+    for _ in 0..300 {
+        tick(&svc, &p);
+        if !svc.soft_thermal_status().active {
+            break;
+        }
+        assert!(p.range().1 <= 1950, "climbing back, never past the new clock: {:?}", p.range());
+    }
+    assert!(!svc.soft_thermal_status().active);
+    assert_eq!(p.m(|m| m.read_voltage_lock_mv(0)), 950, "the cap came back");
+
+    // Behind the service's back, then a driver reset mid-hold: only the remembered 950 mV is left.
+    // (Warm again first: held to the lower curve's clock, the simulated card no longer reaches 60 °C.)
+    p.m(|m| m.fixed_load = Some(100.0));
+    p.m(|m| m.set_sim_temp_c(72.0));
+    until_holding(&svc, &p);
+    let lower = lowered_curve(&svc, 450);
+    p.m(|m| m.set_vf_curve_targets(0, &lower)).unwrap();
+    p.m(|m| m.set_clock_range(0, 0, 0)).unwrap();
+    p.resets.fetch_add(1, Ordering::SeqCst);
+    tick(&svc, &p);
+    let s = svc.soft_thermal_status();
+    assert!(s.active && s.ceiling_mhz <= 1800, "{s:?}");
+    assert_eq!(p.range(), (0, s.ceiling_mhz), "written again after the reset");
+    assert_eq!(svc.read_voltage_lock_mv(), 950, "the cap is still the one carried");
+    svc.release_soft_thermal_limit();
+    assert_eq!(p.m(|m| m.read_voltage_lock_mv(0)), 950);
+}
+
+/// A cap whose clock the curve will not give is bounded by the clock the card ran under it when the
+/// hold started (at most the cap's own), rather than left unbounded while reported as held.
+#[test]
+fn a_cap_with_no_curve_clock_is_bounded_by_the_clock_it_ran_at() {
+    let (svc, p) = rig();
+    p.no_curve.store(true, Ordering::SeqCst);
+    svc.apply(&TuningProfile { target_voltage_mv: 950, ..limit(60) });
+    let under_cap = p.m(|m| m.read_telemetry(0)).unwrap().core_clock_mhz;
+    assert_eq!(under_cap, 2250.0, "the simulated card runs the cap's clock");
+    until_holding(&svc, &p);
+    for _ in 0..100 {
+        tick(&svc, &p);
+        let s = svc.soft_thermal_status();
+        assert!(s.ceiling_mhz <= 2250, "{s:?}");
+    }
+    assert_eq!(svc.read_voltage_lock_mv(), 950, "bounded, so held");
+    svc.release_soft_thermal_limit();
+    assert_eq!(p.m(|m| m.read_voltage_lock_mv(0)), 950);
 }

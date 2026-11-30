@@ -140,6 +140,13 @@ pub fn start(
         } else {
             String::new()
         };
+        // This card's stock rail ceilings and OCP limits, and its measured voltage ceilings, before
+        // anything is written to it. The window seeds them too, but only after this: a recovered
+        // trial and the logon profile ran with none, so a disarmed rail or OCP limit was not put
+        // back (an OCP limit survives a reboot) while the journal was cleared as recovered.
+        if shared.settings().seed_card(&service) {
+            shared.save_settings();
+        }
         let outcome = recover_and_apply(&shared, apply_profile.as_deref(), &label, count > 1, &log);
         if outcome.recovered && index == selected {
             apply_profile = None;
@@ -212,7 +219,8 @@ fn recover_and_apply(
     let Some(profile) = confirmed else {
         let how = if several {
             format!(
-                " Select that card and tick Startup, or run `rochgpu startup --enable \"{name}\"` to confirm it on every card."
+                " Select that card and tick Startup, or run `{} startup --enable \"{name}\"` to confirm it on every card.",
+                crate::cli::EXE_NAME
             )
         } else {
             String::new()
@@ -309,7 +317,7 @@ mod tests {
         assert_eq!(log.matches("Confirmed startup profile 'Slot 1' applied on").count(), 1, "{log}");
         assert!(log.contains("PCI bus 2, slot 0).") || log.contains("(PCI bus 2, slot 0)"), "{log}");
         assert!(log.contains("before it can run at logon on"), "{log}");
-        assert!(log.contains("rochgpu startup --enable"), "{log}");
+        assert!(log.contains(&format!("{} startup --enable", crate::cli::EXE_NAME)), "{log}");
 
         // Approved on both: both are tuned, and nothing is left to confirm.
         approve(&store, 0, "Slot 1");
@@ -317,6 +325,34 @@ mod tests {
         let log = logon(&store);
         assert_eq!(log.matches("Confirmed startup profile 'Slot 1' applied on").count(), 2, "{log}");
         assert!(!log.contains("before it can run at logon"), "{log}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Recovery and the logon apply write to the card before the window exists, so they need its
+    /// stock rail ceilings and OCP limits first: a disarmed lever writes them back. Seeded only by the
+    /// window, they were 0 here, and a recovered trial left an OCP limit (which survives a reboot)
+    /// where the crash put it.
+    #[test]
+    fn startup_seeds_the_cards_stock_figures_before_writing() {
+        let dir = std::env::temp_dir().join(format!("roch-startup-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(ProfileStore::new(Some(dir.clone())).unwrap());
+        let flags = Flags::parse(&v(&["--mock"]));
+        let Started::Window { shared, .. } =
+            start(&flags, store.clone(), AppSettings::default(), Arc::new(NoTask), |_| false)
+        else {
+            panic!("the window opens");
+        };
+        let svc = &shared.service;
+        assert_eq!((svc.nvvdd_ocp_default_ma(), svc.msvdd_ocp_default_ma()), (300_000, 120_000));
+        assert_eq!((svc.nvvdd_default_max_mv(), svc.msvdd_default_max_mv()), (1035, 985));
+        let s = store.load_settings();
+        assert_eq!(
+            s.nvvdd_ocp_default_by_gpu.get("Simulated RTX 4070 SUPER"),
+            Some(&300_000),
+            "recorded on first sight"
+        );
+        drop(shared);
         let _ = std::fs::remove_dir_all(dir);
     }
 

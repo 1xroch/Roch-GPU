@@ -113,8 +113,11 @@ pub struct GpuCapabilities {
     /// Fan speed range in percent.
     pub fan_min_percent: i32,
     pub fan_max_percent: i32,
-    /// Number of independently controllable fans (0 if fan control unsupported).
+    /// Number of fans the card reports (0 if fan control unsupported).
     pub fan_count: i32,
+    /// The fans take one duty together (Intel runs one hardware curve for all of them), so a duty
+    /// per fan is not offered: the fan window's sliders always move as one.
+    pub fans_move_together: bool,
 
     /// The core rail's own voltage ceiling can be moved (distinct from boost and V/F cap).
     pub can_set_voltage_rail: bool,
@@ -263,6 +266,7 @@ impl Default for GpuCapabilities {
             fan_min_percent: 0,
             fan_max_percent: 100,
             fan_count: 0,
+            fans_move_together: false,
             can_set_voltage_rail: false,
             voltage_rail_min_mv: 0,
             voltage_rail_max_mv: 0,

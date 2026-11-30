@@ -549,12 +549,28 @@ fn reset_loads_stock_and_disarms() {
     vm.apply();
     vm.toggle_lever(XocLever::MSVDD);
     vm.run_jobs_inline();
+    let confirmed = f.shared.recovery().as_ref().unwrap().last_confirmed();
+    assert_eq!(confirmed.map(|p| p.core_offset_mhz), Some(150), "the apply was a confirmed trial");
     vm.reset();
     vm.run_jobs_inline();
     assert_eq!(vm.status, "Reset to driver defaults");
     assert_eq!(vm.get(Field::CoreOffset), 0);
     assert!(vm.xoc_armed().is_empty());
     assert!(!vm.pending_changes());
+    // A trial that fails from here rolls back to stock, where the card is, not to +150 MHz.
+    assert!(f.shared.recovery().as_ref().unwrap().last_confirmed().is_none());
+}
+
+/// A job that panics reports an error instead of leaving the window busy for good.
+#[test]
+fn a_panicking_job_does_not_leave_the_window_busy() {
+    let f = fixture();
+    let mut vm = vm(&f);
+    vm.queue_custom("Applying fans…", |_| panic!("simulated driver fault"));
+    vm.run_jobs_inline();
+    assert!(!vm.busy());
+    assert!(vm.status_is_error, "{}", vm.status);
+    assert!(vm.status.contains("Applying fans stopped on an internal error (simulated driver fault)"), "{}", vm.status);
 }
 
 #[test]
@@ -1072,4 +1088,47 @@ fn the_record_holds_what_was_written_not_what_is_on_screen() {
     assert_ne!(other, name);
     assert!(!f.shared.settings().levers_on_card_by_gpu.contains_key(&other), "nothing recorded for it");
     assert!(f.shared.settings().levers_on_card_by_gpu.contains_key(&name), "the first card's record is kept");
+}
+
+/// A launch recovers only the card the window opens on, so a trial interrupted on another card is
+/// recovered when that card is picked, rather than left pending with every apply refused.
+#[test]
+fn switching_to_a_card_recovers_its_interrupted_trial() {
+    let f = multi_fixture();
+    let svc = f.shared.service.clone();
+    svc.select_gpu(1).unwrap();
+    let mut journal = f.shared.open_recovery().unwrap();
+    journal.begin(&TuningProfile { core_offset_mhz: 90, ..Default::default() }).unwrap();
+    assert!(journal.has_pending());
+    drop(journal);
+    svc.select_gpu(0).unwrap();
+
+    let mut model = vm(&f);
+    model.switch_gpu(1).unwrap();
+    assert_eq!(model.status, "Recovered an interrupted profile trial on this GPU.");
+    assert!(f.shared.recovery().as_ref().is_some_and(|r| !r.has_pending()));
+    assert_eq!(svc.read_tuning_state().unwrap().core_offset_mhz, 0, "rolled back to stock");
+}
+
+/// A Reset that landed is reported as one even when the journal cannot record it: the journal's
+/// error is logged, and the editor still goes back to stock.
+#[test]
+fn a_reset_that_landed_is_not_reported_failed_over_the_journal() {
+    let f = fixture();
+    let mut vm = vm(&f);
+    vm.set(Field::CoreOffset, 150);
+    vm.apply();
+    vm.run_jobs_inline();
+    // The journal can no longer be replaced: a folder stands where its file was.
+    let path = f.shared.recovery().as_ref().unwrap().path().to_path_buf();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    vm.reset();
+    vm.run_jobs_inline();
+    assert_eq!(vm.status, "Reset to driver defaults");
+    assert!(!vm.status_is_error);
+    assert_eq!(vm.get(Field::CoreOffset), 0);
+    let log = std::fs::read_to_string(f.shared.log_path()).unwrap_or_default();
+    assert!(log.contains("Reset: the recovery journal could not record it"), "{log}");
+    let _ = std::fs::remove_dir(&path);
 }

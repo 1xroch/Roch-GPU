@@ -1185,16 +1185,25 @@ pub fn read_volt_rails(h: GpuHandle) -> Vec<VoltRail> {
 }
 
 /// Read-modify-write of the rail control block, setting `fields` (offsets within the rail's entry).
-/// The fetch's status is ignored, as the C# did. -1 when the rail is absent or the setter missing.
+/// -1 when the rail is absent or an entry point missing.
+///
+/// The block covers every rail in the mask, so a write sends the other rail's offsets and every
+/// reserved field back too. Those come from the read; when it fails (the C# went on regardless) the
+/// buffer is zeroes, and writing it set the other rail back to no offset and zeroed fields the driver
+/// validates, all under a status that reads as this rail's success. So a failed read is returned as
+/// the status and nothing is written, as the OCP write already does.
 fn write_rail_fields(h: GpuHandle, rail: i32, fields: &[usize], offset_uv: i32) -> i32 {
     let mask = read_rail_mask(h);
     let Some(slot) = rail_slot(mask, rail) else { return -1 };
-    let Some(set) = raw(FN_VOLT_RAILS_SET_CONTROL) else { return -1 };
+    let (Some(set), Some(get)) = (raw(FN_VOLT_RAILS_SET_CONTROL), raw(FN_VOLT_RAILS_GET_CONTROL)) else {
+        return -1;
+    };
     let word = nvapi::version_word(VOLT_RAILS_CONTROL_SIZE, VOLT_RAILS_VERSION);
     let mut b = request(VOLT_RAILS_CONTROL_SIZE, CALL_SLACK, word);
     b.put_u32(RAIL_MASK_OFFSET, mask);
-    if let Some(get) = raw(FN_VOLT_RAILS_GET_CONTROL) {
-        invoke(get, h, &mut b);
+    let read = invoke(get, h, &mut b);
+    if read != 0 {
+        return read;
     }
     b.put_u32(0, word);
     b.put_u32(RAIL_MASK_OFFSET, mask);
