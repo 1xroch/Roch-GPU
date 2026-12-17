@@ -10,4 +10,4 @@ pub mod tuning;
 pub use profile_store::{AppSettings, LeversOnCard, ProfileStore};
 pub use recovery::ProfileRecovery;
 pub use telemetry_history::TelemetryHistory;
-pub use tuning::{FanSettings, ListenerId, ServiceEvent, SoftThermalStatus, TuningService};
+pub use tuning::{FanSettings, ListenerId, PollMode, ServiceEvent, SoftThermalStatus, TuningService};

@@ -131,11 +131,14 @@ pub(crate) const MAX_DOMAIN_TYPE: i32 = 31;
 #[derive(Debug, Default)]
 pub(crate) struct MemoryChipState {
     /// GDDR6X or GDDR7, the memory whose chips report through these registers. Read once.
-    supported: bool,
+    pub(super) supported: bool,
+    /// True once the register readings have been confirmed against the card's public reading
+    /// (Blackwell edge check, or memory-junction agreement on Ada/Ampere GDDR6X).
+    pub(super) confirmed: bool,
     /// Which partitions answer; empty until one does, and looked for again until then.
-    layout: crate::private::MemoryLayout,
+    pub(super) layout: crate::private::MemoryLayout,
     /// Whether a back-of-board chip has ever read differently from its front one.
-    backs_differ: bool,
+    pub(super) backs_differ: bool,
 }
 
 /// Which mask strategy worked for `SetClockBoostTable` on a GPU.
@@ -155,8 +158,8 @@ pub struct NvidiaBackend {
     thermal_mask: HashMap<usize, u32>,
     /// Cached `read_rail_mask` per GPU so telemetry and rail reads skip `VOLT_RAILS_GET_INFO`.
     rail_mask: HashMap<usize, u32>,
-    /// Winning `POWER_SHAPES` index per GPU so telemetry skips rejected layouts.
-    power_rail_shape: HashMap<usize, Option<usize>>,
+    /// Winning `(POWER_SHAPES index, channel bitmask)` per GPU so telemetry skips rejected layouts.
+    power_rail_probe: HashMap<usize, Option<(usize, u32)>>,
     /// Which NVAPI cooler interface (`Legacy` vs `Client`) each GPU responds to.
     cooler_api: HashMap<usize, crate::wrapper::CoolerApiKind>,
     /// Whether this card's hot spot is read from the Blackwell register: true once the edge check
@@ -228,7 +231,7 @@ impl NvidiaBackend {
             caps_cache: HashMap::new(),
             thermal_mask: HashMap::new(),
             rail_mask: HashMap::new(),
-            power_rail_shape: HashMap::new(),
+            power_rail_probe: HashMap::new(),
             cooler_api: HashMap::new(),
             blackwell_hotspot_map: HashMap::new(),
             memory_chips: HashMap::new(),
@@ -323,8 +326,8 @@ impl NvidiaBackend {
         self.gpus.get(index).copied().ok_or_else(|| GpuError::new(format!("NVIDIA GPU index {index} is out of range.")))
     }
 
-    fn device_name(&self, index: usize) -> String {
-        self.devices.get(index).map(|d| d.name.clone()).unwrap_or_default()
+    fn device_name(&self, index: usize) -> &str {
+        self.devices.get(index).map(|d| d.name.as_str()).unwrap_or("")
     }
 
     /// NVML enumerates by PCI bus and NVAPI does not, so on a multi-GPU box the ordinals disagree.
@@ -363,12 +366,12 @@ impl NvidiaBackend {
         if rops <= 0 {
             rops = part.map(|p| p.2).unwrap_or(0);
         }
-        let tmus = if cores > 0 { cores / 32 } else { 0 };
 
         let code = match part {
             Some(p) => p.1.to_string(),
             None => nvapi::short_name(g).unwrap_or_default(),
         };
+        let tmus = tmus_for(cores, &code);
         let memory_type = nvapi::ram_type(g).unwrap_or(0);
         let memory_maker = nvapi::ram_maker(g).unwrap_or(0);
         let bus_width = nvapi::ram_bus_width(g).unwrap_or(0);
@@ -377,22 +380,37 @@ impl NvidiaBackend {
         let nvml_index = self.nvml_index_for(gpu);
         let pcie = nvml::pcie_link(nvml_index);
         let rebar = nvml::resizable_bar_enabled(nvml_index);
+        let pci_address = nvml::pci_bus_address(nvml_index);
+        let bios_version = if !device.bios_version.trim().is_empty() {
+            device.bios_version.clone()
+        } else {
+            nvml::vbios_version(nvml_index).unwrap_or_default()
+        };
 
         // The driver's base and boost clocks (types 1 and 2), MHz. They are the stock figures, not
         // moved by an applied offset: with +315 MHz on an RTX 5060 Ti they still read 2407 / 2572,
         // as GPU-Z's default clock does. NVAPI reports memory at half its transfer rate on every GDDR
         // generation here (14001 MHz for GDDR7 at 28 Gbps).
-        let domain_mhz = |clock_type: u32, domain: u32| {
-            nvapi::clock_frequencies(g, clock_type)
-                .map(|c| c.clocks[domain as usize].frequency_khz as f64 / 1000.0)
+        let read_domain = |clocks: Option<&nvapi::ClockFrequencies>, domain: u32| {
+            clocks
+                .map(|c| c.clocks[domain as usize])
+                .filter(|d| d.is_present != 0 && d.frequency_khz > 0)
+                .map(|d| d.frequency_khz as f64 / 1000.0)
                 .unwrap_or(0.0)
         };
-        let base_mhz = domain_mhz(1, caps::DOMAIN_GRAPHICS);
-        let boost_mhz = domain_mhz(2, caps::DOMAIN_GRAPHICS);
-        let memory_mhz = domain_mhz(1, caps::DOMAIN_MEMORY);
+        let base_clocks = nvapi::clock_frequencies(g, 1).ok();
+        let boost_clocks = nvapi::clock_frequencies(g, 2).ok();
+        let base_mhz = read_domain(base_clocks.as_deref(), caps::DOMAIN_GRAPHICS);
+        let boost_mhz = read_domain(boost_clocks.as_deref(), caps::DOMAIN_GRAPHICS);
+        let memory_mhz = read_domain(base_clocks.as_deref(), caps::DOMAIN_MEMORY);
         // The same once-read default limit the power percentage divides by.
         let tdp = *self.tdp_watts.entry(gpu).or_insert_with(|| nvml::default_power_limit_watts(nvml_index));
 
+        let mut base = GpuGraphicsInfo::from_device(&device);
+        base.bios_version = bios_version;
+        if let Some(addr) = pci_address {
+            base.bus_address = addr;
+        }
         Ok(GpuGraphicsInfo {
             device_id: pci
                 .map(|p| {
@@ -429,7 +447,7 @@ impl NvidiaBackend {
                 Some(false) => "Disabled".into(),
                 None => String::new(),
             },
-            ..GpuGraphicsInfo::from_device(&device)
+            ..base
         })
     }
 
@@ -482,13 +500,34 @@ pub fn power_rail_name(index: i32, total: i32) -> String {
     }
 }
 
+/// TMU count derived from CUDA cores using the architecture's cores-per-TMU ratio:
+/// Ampere/Ada/Blackwell have 128 cores & 4 TMUs per SM (32:1); Turing/Pascal/Maxwell are 16:1;
+/// Kepler is 12:1. Unrecognised families return 0 rather than guessing.
+fn tmus_for(cores: i32, code: &str) -> i32 {
+    if cores <= 0 {
+        return 0;
+    }
+    let v = code.to_uppercase();
+    if v.starts_with("GB") || v.starts_with("AD") || v.starts_with("GA") || v.starts_with("GH") {
+        cores / 32
+    } else if v.starts_with("TU") || v.starts_with("GP") || v.starts_with("GM") || v.starts_with("GV") {
+        cores / 16
+    } else if v.starts_with("GK") {
+        cores / 12
+    } else {
+        0
+    }
+}
+
 fn technology_for(code: &str) -> &'static str {
     let v = code.to_uppercase();
-    if v.starts_with("GB") || v.starts_with("AD") {
+    if v.starts_with("GA100") {
+        "7 nm"
+    } else if v.starts_with("GB") || v.starts_with("AD") || v.starts_with("GH") {
         "4 nm"
     } else if v.starts_with("GA") {
         "8 nm"
-    } else if v.starts_with("TU") {
+    } else if v.starts_with("TU") || v.starts_with("GV") {
         "12 nm"
     } else {
         ""
@@ -497,6 +536,7 @@ fn technology_for(code: &str) -> &'static str {
 
 fn memory_type_label(code: u32) -> String {
     match code {
+        14 => "GDDR6".into(),
         15 => "GDDR6X".into(),
         16 => "GDDR7".into(),
         1..=10 => nvapi::memory_type_name(code),
@@ -548,6 +588,9 @@ impl GpuBackend for NvidiaBackend {
     }
     fn read_temperature_only(&mut self, gpu: usize) -> Result<GpuTelemetry> {
         self.read_temperature_only_impl(gpu)
+    }
+    fn read_compact_telemetry(&mut self, gpu: usize) -> Result<GpuTelemetry> {
+        self.read_compact_telemetry_impl(gpu)
     }
     fn read_tuning_state(&mut self, gpu: usize) -> Result<GpuTuningState> {
         self.read_tuning_state_impl(gpu)
@@ -668,11 +711,18 @@ mod tests {
     #[test]
     fn identity_labels() {
         assert_eq!(technology_for("gb203-300"), "4 nm");
+        assert_eq!(technology_for("GA100"), "7 nm");
         assert_eq!(technology_for("GA102"), "8 nm");
         assert_eq!(technology_for("TU104"), "12 nm");
         assert_eq!(technology_for(""), "");
+        assert_eq!(tmus_for(7680, "AD104-400"), 240);
+        assert_eq!(tmus_for(4352, "TU102"), 272);
+        assert_eq!(tmus_for(2560, "GP104"), 160);
+        assert_eq!(tmus_for(2880, "GK110"), 240);
+        assert_eq!(tmus_for(1024, ""), 0);
         assert_eq!(memory_type_label(16), "GDDR7");
         assert_eq!(memory_type_label(15), "GDDR6X");
+        assert_eq!(memory_type_label(14), "GDDR6");
         assert_eq!(memory_type_label(8), "GDDR5");
         assert_eq!(memory_type_label(12), "Type 12");
         assert_eq!(memory_type_label(0), "");

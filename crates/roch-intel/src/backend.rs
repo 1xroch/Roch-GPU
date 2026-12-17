@@ -560,6 +560,35 @@ impl IntelBackend {
         Ok(GpuTelemetry { temperature_c: sensor(b.bytes(), 104), ..GpuTelemetry::default() })
     }
 
+    fn read_compact_telemetry_impl(&mut self, gpu: usize) -> R<GpuTelemetry> {
+        let (api, c) = self.parts(gpu)?;
+        let b =
+            api.read(c.handle, "ctlPowerTelemetryGetV2", igcl::POWER_TELEMETRY_SIZE, igcl::POWER_TELEMETRY_VERSION)?;
+        let b = b.bytes();
+        let (time, energy) = (sensor(b, 8), sensor(b, 376));
+        let dt = time - c.time;
+        let power = rate(energy, c.energy, dt);
+        if time.is_finite() && (dt > 0.0 || !c.time.is_finite()) {
+            c.time = time;
+            c.energy = energy;
+        }
+        const LIMITS: [(usize, &str); 5] =
+            [(200, "Power"), (201, "Thermal"), (202, "Current"), (203, "Voltage"), (204, "Utilization")];
+        let limit_reason = LIMITS
+            .iter()
+            .filter(|(offset, _)| b.get(*offset).is_some_and(|&v| v != 0))
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>()
+            .join(" / ");
+        Ok(GpuTelemetry {
+            temperature_c: sensor(b, 104),
+            power_watts: power,
+            voltage_mv: sensor(b, 56) * 1000.0,
+            limit_reason: if limit_reason.is_empty() { "None".into() } else { limit_reason },
+            ..GpuTelemetry::default()
+        })
+    }
+
     fn read_telemetry_impl(&mut self, gpu: usize) -> R<GpuTelemetry> {
         let (api, c) = self.parts(gpu)?;
         let b =
@@ -1170,6 +1199,10 @@ impl GpuBackend for IntelBackend {
 
     fn read_temperature_only(&mut self, gpu: usize) -> roch_core::Result<GpuTelemetry> {
         Ok(self.read_temperature_only_impl(gpu)?)
+    }
+
+    fn read_compact_telemetry(&mut self, gpu: usize) -> roch_core::Result<GpuTelemetry> {
+        Ok(self.read_compact_telemetry_impl(gpu)?)
     }
 
     fn read_tuning_state(&mut self, gpu: usize) -> roch_core::Result<GpuTuningState> {

@@ -14,6 +14,8 @@
 // part 2 of the port fills in; until those land, some of it has no caller outside the tests.
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 use roch_core::models::{clock_step, ocp_bounds};
 use roch_core::services::LeversOnCard;
 use roch_core::util::boot_time_unix_s;
@@ -317,7 +319,7 @@ pub struct MainViewModel {
     /// the driver's own values (a full range for the clock locks), and arming those pinned nothing.
     disarmed_values: Vec<(XocLever, Vec<(Field, i32)>)>,
 
-    telemetry: Option<GpuTelemetry>,
+    telemetry: Option<Arc<GpuTelemetry>>,
     last_ceiling: i32,
     last_boost_ceiling: i32,
 
@@ -403,11 +405,14 @@ impl MainViewModel {
             shared.save_settings();
         }
 
-        // Seed the sliders with what the driver currently has.
-        match svc.read_current_as_profile() {
-            Ok(mut cur) => {
+        // Seed the sliders with what the driver currently has (capturing the live tuning state in
+        // the same round-trip so lever adoption below does not pay a second NVAPI read).
+        let mut initial_state = None;
+        match svc.read_current_as_profile_and_state() {
+            Ok((mut cur, state)) => {
                 cur.clamp_to(&vm.caps);
                 vm.load_into_editor(&cur);
+                initial_state = Some(state);
             }
             Err(e) => {
                 vm.load_into_editor(&TuningProfile::stock(&vm.caps, Some(&name)));
@@ -423,7 +428,7 @@ impl MainViewModel {
         if svc.applied_profile().is_none()
             && let Some(rec) = &on_record
         {
-            match svc.read_tuning_state() {
+            match initial_state.map(Ok).unwrap_or_else(|| svc.read_tuning_state()) {
                 Ok(live) => {
                     let adopted = svc.adopt_levers_on_card(rec, rec.still_on_card(&live, boot_time_unix_s()));
                     vm.show_levers_on_card(adopted, rec);
@@ -1683,12 +1688,17 @@ impl MainViewModel {
     // ------------------------------------------------------------------ live telemetry
 
     pub fn telemetry(&self) -> Option<&GpuTelemetry> {
-        self.telemetry.as_ref()
+        self.telemetry.as_deref()
     }
 
     /// A new foreground sample, or `None` when polling went to the background. Persists a newly
     /// observed voltage ceiling, which moves rarely, so this writes rarely.
     pub fn set_telemetry(&mut self, t: Option<GpuTelemetry>) {
+        self.set_telemetry_arc(t.map(Arc::new));
+    }
+
+    /// Shared-reference variant used by the GUI event pump so each sample avoids a deep clone.
+    pub fn set_telemetry_arc(&mut self, t: Option<Arc<GpuTelemetry>>) {
         self.telemetry = t;
         let svc = &self.shared.service;
         let (stock, boost) = (svc.stock_ceiling_mv(), svc.boost_ceiling_mv());

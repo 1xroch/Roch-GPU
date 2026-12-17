@@ -79,8 +79,10 @@ pub fn run(args: &[String]) -> i32 {
             Started::Window { .. } => 0,
         };
     }
-    // The driver half of startup runs beside the window's creation rather than before it.
-    let boot = Boot::spawn(flags, store, settings);
+    let startup_prefs =
+        preferences::Prefs::from_json(&settings.ui_preferences, settings.dark_mode, settings.poll_interval_ms);
+    // The driver half of startup (plus font disk reads) runs beside the window's creation rather than before it.
+    let boot = Boot::spawn(flags, store, settings, startup_prefs.font_family.clone());
 
     // A second launch cannot open a window of its own, so it asks this one to come forward.
     let (show_tx, show_rx) = channel::<()>();
@@ -113,18 +115,28 @@ pub fn run(args: &[String]) -> i32 {
     #[cfg(windows)]
     let (width, height) = (windows::main_window::WIDTH, windows::main_window::MIN_HEIGHT);
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Roch GPU")
+        .with_app_id("RochGPU")
+        .with_inner_size([width, height])
+        // A fixed size is what tells a tiling compositor this window floats, and the minimum is
+        // half of how it says so. The window scrolls if it is ever asked to be smaller.
+        .with_min_inner_size(if cfg!(windows) { [420.0, 300.0] } else { [width, height] })
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_maximize_button(false)
+        .with_icon(assets::window_icon());
+    if startup_prefs.always_on_top {
+        viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
+    }
+    if startup_prefs.remember_positions
+        && let Some(position) = startup_prefs.positions.get("Roch GPU")
+        && let Some(at) = native::position_points(*position, 1.0)
+    {
+        viewport = viewport.with_position(at);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Roch GPU")
-            .with_app_id("RochGPU")
-            .with_inner_size([width, height])
-            // A fixed size is what tells a tiling compositor this window floats, and the minimum is
-            // half of how it says so. The window scrolls if it is ever asked to be smaller.
-            .with_min_inner_size(if cfg!(windows) { [420.0, 300.0] } else { [width, height] })
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_icon(assets::window_icon()),
+        viewport,
         renderer: eframe::Renderer::Glow,
         centered: true,
         persist_window: false,
@@ -265,9 +277,14 @@ struct Boot {
 }
 
 impl Boot {
-    fn spawn(flags: Flags, store: Arc<ProfileStore>, settings: AppSettings) -> Self {
+    fn spawn(flags: Flags, store: Arc<ProfileStore>, settings: AppSettings, font_family: String) -> Self {
         let log_path = store.root_directory().join("roch-gpu.log");
         let tasks: Arc<dyn StartupTasks> = Arc::new(PrefetchedStartup::start(Arc::new(SchtasksStartup)));
+        // Pre-read font files from disk in parallel with both driver init and OpenGL setup so
+        // `theme::install_fonts` hits the warm cache in <0.1 ms when the window creator runs.
+        let _ = std::thread::Builder::new().name("RochGPU fonts".into()).stack_size(256 * 1024).spawn(move || {
+            let _ = theme::build_fonts(&font_family);
+        });
         let spawned = std::thread::Builder::new().name("RochGPU startup".into()).spawn(move || {
             match startup::start(&flags, store, settings, tasks, offer_mock) {
                 Started::Exit(code) => Booted::Exit(code),

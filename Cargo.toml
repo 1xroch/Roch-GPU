@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/roch-core", "crates/roch-nvidia", "crates/roch-amd", "crates/roch-amdgpu", "crates/roch-intel", "crates/roch-gpu", "xtask"]
 
 [workspace.package]
-version = "1.1.6"
+version = "1.1.7"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["Roch Studio"]
@@ -18,7 +18,6 @@ roch-amdgpu = { path = "crates/roch-amdgpu" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
-sha2 = "0.10"
 libloading = "0.8"
 libc = "0.2"
 winreg = "0.55"

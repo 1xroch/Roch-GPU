@@ -1265,5 +1265,5 @@ fn graphics_info_names_the_board() {
     assert_eq!(info.bus_interface, "4.0 x16");
     assert_eq!(info.bios_version, "113-D70401XT-P11");
     assert_eq!(info.bus_address, "0000:04:00.0");
-    assert_eq!(info.memory_size, "19.98 GB");
+    assert_eq!(info.memory_size, "20 GB");
 }

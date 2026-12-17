@@ -143,6 +143,19 @@ fn shell_open_os(target: &std::ffi::OsStr) -> Result<(), String> {
 /// Match windows on the calling UI thread. GetWindowText sends WM_GETTEXT to windows
 /// in our process, so enumerating driver/helper threads here can block the entire UI.
 #[cfg(windows)]
+pub fn trim_working_set() {
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: GetCurrentProcess returns the current-process pseudo-handle.
+    unsafe {
+        K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}
+
+#[cfg(windows)]
 fn own_window(title: &str) -> windows_sys::Win32::Foundation::HWND {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW};

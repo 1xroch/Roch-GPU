@@ -105,6 +105,7 @@ pub fn format_reading(v: f64, unit: &str, decimals: usize) -> String {
     match unit {
         "gen" => format!("Gen {v:.0}"),
         "lanes" => format!("x{v:.0}"),
+        "pstate" => format!("P{v:.0}"),
         _ => format!("{v:.decimals$} {unit}"),
     }
 }
@@ -145,9 +146,22 @@ pub fn power_rail_name(index: usize, total: usize) -> String {
     if total == KNOWN.len() && index < KNOWN.len() { KNOWN[index].into() } else { format!("Rail {index}") }
 }
 
-/// The PCIe link figures read "Gen 5" and "x16"; their average says nothing, so it is not shown.
+/// Below this an unnamed numbered clock domain is not running (e.g. type 31 reads 0.005 MHz on
+/// RTX 5070 Ti, whereas real hardware domains like Ada type 5 tick at hundreds/thousands of MHz).
+const DOMAIN_RUNNING_MHZ: f64 = 1.0;
+
+/// Parse an NVAPI/NVML performance state string like `"P0"`, `"P2"`, `"P8"` into its numeric level.
+fn parse_pstate(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix('P').or_else(|| trimmed.strip_prefix('p'))?;
+    let n: u32 = digits.parse().ok()?;
+    (n <= 16).then_some(n as f64)
+}
+
+/// The PCIe link figures read "Gen 5" and "x16" and the performance state reads "P0"; their
+/// averages say nothing, so they are not shown.
 fn is_link_unit(unit: &str) -> bool {
-    matches!(unit, "gen" | "lanes" | "GT/s")
+    matches!(unit, "gen" | "lanes" | "GT/s" | "pstate")
 }
 
 /// The row that stands for every memory chip: the hottest of them, with which one it is.
@@ -204,6 +218,12 @@ impl TelemetryTable {
         if !first.msvdd_mv.is_nan() {
             t.sensor("msvdd", "MSVDD (measured)", "mV", 1);
         }
+        let rail_count = first.rail_amps.len().max(first.rail_volts.len());
+        for (i, &v) in first.rail_volts.iter().enumerate() {
+            if v.is_finite() && v > 0.0 {
+                t.sensor(&format!("railV{i}"), &format!("{} voltage", power_rail_name(i, rail_count)), "V", 3);
+            }
+        }
 
         t.group("Clocks");
         t.sensor("core", "GPU core", "MHz", 0);
@@ -228,7 +248,7 @@ impl TelemetryTable {
         if caps.can_set_sys_offset || extra.contains(&"sys") {
             t.sensor("sys", "SYS", "MHz", 0);
         }
-        if caps.can_set_video_offset {
+        if caps.can_set_video_offset || extra.contains(&"video") {
             t.sensor("video", "Video", "MHz", 0);
         }
         // Whatever else this card reports: the backend names what has been checked against the
@@ -258,15 +278,19 @@ impl TelemetryTable {
         if !caps.power_limit_is_offset || first.power_percent.is_finite() {
             t.sensor("tdp", "Total, % of TDP", "%", 1);
         }
+        for i in 0..rail_count {
+            let amps = first.rail_amps.get(i).copied();
+            let volts = first.rail_volts.get(i).copied();
+            if amps.is_some_and(|a| a.is_finite() && a >= 0.0) && volts.is_some_and(|v| v.is_finite() && v > 0.0) {
+                t.sensor(&format!("railW{i}"), &format!("{} power", power_rail_name(i, rail_count)), "W", 1);
+            }
+        }
 
-        // Measured 12 V rail currents from the card's power monitor. Index 0 is the board total;
-        // the rest are the supply rails behind it. NOT the current an OCP limit guards — those
-        // rails sit after the VRM at about a volt, and this family does not report them.
+        // Measured rail currents from the card's power monitor.
         if !first.rail_amps.is_empty() {
             t.group("Rail current");
-            let n = first.rail_amps.len();
-            for i in 0..n {
-                t.sensor(&format!("railA{i}"), &power_rail_name(i, n), "A", 2);
+            for i in 0..first.rail_amps.len() {
+                t.sensor(&format!("railA{i}"), &power_rail_name(i, rail_count), "A", 2);
             }
         }
 
@@ -281,6 +305,11 @@ impl TelemetryTable {
 
         t.group("Memory");
         t.sensor("memused", if caps.power_limit_is_offset { "Dedicated VRAM used" } else { "Allocated" }, "MB", 0);
+
+        if parse_pstate(&first.perf_state).is_some() {
+            t.group("Other");
+            t.sensor("pstate", "Performance state", "pstate", 0);
+        }
 
         t.restripe();
         t
@@ -335,6 +364,8 @@ impl TelemetryTable {
             ("hotspot", "Hot spot", "°C", t.hot_spot_c),
             ("memtemp", "Memory junction", "°C", t.memory_temperature_c),
             ("volt", "GPU core (VID)", "mV", t.voltage_mv),
+            ("nvvdd", "NVVDD (measured)", "mV", t.nvvdd_mv),
+            ("msvdd", "MSVDD (measured)", "mV", t.msvdd_mv),
             ("watts", "Board draw", "W", t.power_watts),
             ("fclk", "Fabric (FCLK)", "MHz", t.fabric_clock_mhz),
             ("socclk", "SoC", "MHz", t.soc_clock_mhz),
@@ -359,11 +390,45 @@ impl TelemetryTable {
         self.put("load", t.gpu_load_percent);
         self.put("memload", t.memory_load_percent);
         self.put("watts", t.power_watts);
-        for (i, a) in t.rail_amps.iter().enumerate() {
-            self.put(&format!("railA{i}"), *a);
+        let rail_count = t.rail_amps.len().max(t.rail_volts.len());
+        for i in 0..rail_count {
+            let label = power_rail_name(i, rail_count);
+            let amps = t.rail_amps.get(i).copied();
+            let volts = t.rail_volts.get(i).copied();
+            if let Some(a) = amps {
+                let akey = format!("railA{i}");
+                if a.is_finite() && !self.stats.contains_key(&akey) {
+                    self.insert_sensor(&akey, &label, "A");
+                }
+                self.put(&akey, a);
+            }
+            if let Some(v) = volts {
+                let vkey = format!("railV{i}");
+                let valid_v = if v.is_finite() && v > 0.0 { v } else { f64::NAN };
+                if valid_v.is_finite() && !self.stats.contains_key(&vkey) {
+                    self.insert_sensor(&vkey, &format!("{label} voltage"), "V");
+                }
+                self.put(&vkey, valid_v);
+                if let Some(a) = amps {
+                    let wkey = format!("railW{i}");
+                    let watts = if a.is_finite() && a >= 0.0 && valid_v.is_finite() { a * valid_v } else { f64::NAN };
+                    if watts.is_finite() && !self.stats.contains_key(&wkey) {
+                        self.insert_sensor(&wkey, &format!("{label} power"), "W");
+                    }
+                    self.put(&wkey, watts);
+                }
+            }
         }
         self.put("tdp", t.power_percent);
         self.put("memused", t.memory_used_mb);
+        if let Some(p) = parse_pstate(&t.perf_state) {
+            if !self.stats.contains_key("pstate") {
+                self.insert_sensor("pstate", "Performance state", "pstate");
+            }
+            self.put("pstate", p);
+        } else if self.stats.contains_key("pstate") {
+            self.put("pstate", f64::NAN);
+        }
 
         // The memory chips as one row, ahead of their own: the hottest, and which chip it is. Its
         // minimum, maximum and average follow that hottest figure over the session.
@@ -408,6 +473,24 @@ impl TelemetryTable {
         }
 
         if let Some(extra) = extra_clocks {
+            // Late-discover unnamed numbered domains only once they actually tick (>= 1 MHz), so
+            // live hardware clocks like Ada domain type 5 appear while dead domains like type 31
+            // (0.005 MHz) keep no row.
+            let mut ticking_unnamed: Vec<(i32, &str)> = extra
+                .iter()
+                .filter_map(|(k, &v)| {
+                    let n = k.strip_prefix("domain")?.parse::<i32>().ok()?;
+                    (domain_name(n).is_none()
+                        && v.is_finite()
+                        && v >= DOMAIN_RUNNING_MHZ
+                        && !self.stats.contains_key(k))
+                    .then_some((n, k.as_str()))
+                })
+                .collect();
+            ticking_unnamed.sort_by_key(|&(n, _)| n);
+            for (n, key) in ticking_unnamed {
+                self.insert_sensor(key, &format!("Domain type {n}"), "MHz");
+            }
             for (k, v) in extra {
                 self.put(k, *v);
             }
@@ -432,7 +515,9 @@ impl TelemetryTable {
     /// the bottom when the card had none of that kind before).
     fn insert_sensor(&mut self, key: &str, name: &str, unit: &str) {
         let group = match (key, unit) {
-            ("amdgpu:vram_usage" | "amdgpu:gtt_usage", "%") => "MEMORY",
+            ("amdgpu:vram_usage" | "amdgpu:gtt_usage" | "intel-memory-usage" | "nv:memory-utilization", "%") => {
+                "MEMORY"
+            }
             (_, "°C") => "TEMPERATURES",
             (_, "mV" | "V") => "VOLTAGES",
             (_, "MHz") => "CLOCKS",
@@ -442,6 +527,7 @@ impl TelemetryTable {
             (_, "gen" | "lanes" | "GT/s") => "PCIe LINK",
             (_, "%") => "LOAD",
             (_, "A") => "RAIL CURRENT",
+            (_, "pstate") => "OTHER",
             _ => "LIMITERS",
         }
         .to_uppercase();
@@ -454,10 +540,11 @@ impl TelemetryTable {
         };
         let end =
             self.rows.iter().skip(heading + 1).position(|r| r.is_header).map_or(self.rows.len(), |i| heading + 1 + i);
-        let decimals = match unit {
-            "°C" | "W" | "%" | "GT/s" => 1,
-            "V" => 3,
-            "A" => 2,
+        let decimals = match (key, unit) {
+            ("nvvdd" | "msvdd", "mV") => 1,
+            (_, "°C" | "W" | "%" | "GT/s") => 1,
+            (_, "V") => 3,
+            (_, "A") => 2,
             _ => 0,
         };
         self.stat(key);
@@ -712,8 +799,48 @@ mod tests {
         assert!(at("HUBCLK") < at("DISPCLK"));
         assert!(at("DISPCLK") < at("L2CLK"));
         assert!(at("L2CLK") < at("Reference clock"));
-        assert!(!names.iter().any(|n| n.starts_with("Domain type")), "an unnamed domain gets no row");
-        assert_eq!(at("SYS") + 1, at("HUBCLK"), "domains follow the named clocks");
+        assert!(!names.iter().any(|n| n.starts_with("Domain type")), "an unnamed domain gets no row before ticking");
+        assert!(at("SYS") < at("Video"));
+        assert_eq!(at("Video") + 1, at("HUBCLK"), "domains follow the named clocks");
+    }
+
+    #[test]
+    fn rail_voltages_powers_pstate_and_ticking_unnamed_domain() {
+        let first = GpuTelemetry {
+            rail_amps: vec![16.0, 150.0],
+            rail_volts: vec![12.0, 0.985],
+            perf_state: "P2".into(),
+            supplemental_sensors: vec![
+                sup("nv:memory-utilization", "VRAM usage", "%", 18.4),
+                sup("nv:power-limit", "GPU power limit", "W", 313.5),
+                sup("nv:encoder-load", "Video encoder (NVENC)", "%", 12.0),
+                sup("nv:decoder-load", "Video decoder (NVDEC)", "%", 4.0),
+                sup("intel-memory-usage", "Intel VRAM usage", "%", 22.0),
+            ],
+            ..empty()
+        };
+        let extra: BTreeMap<String, f64> =
+            [("domain5".to_owned(), 1350.0), ("domain31".to_owned(), 0.005), ("video".to_owned(), 2091.0)].into();
+        let mut t = TelemetryTable::new(&first, &GpuCapabilities::default(), extra.keys().map(String::as_str));
+        t.add(&first, Some(&extra));
+        assert_eq!(group_of(&t, "Rail 0 voltage"), "VOLTAGES");
+        assert_eq!(row(&t, "Rail 0 voltage").current, "12.000 V");
+        assert_eq!(row(&t, "Rail 1 voltage").current, "0.985 V");
+        assert_eq!(group_of(&t, "Rail 0 power"), "POWER");
+        assert_eq!(row(&t, "Rail 0 power").current, "192.0 W");
+        assert_eq!(row(&t, "Rail 1 power").current, "147.8 W");
+        assert_eq!(group_of(&t, "Performance state"), "OTHER");
+        let ps = row(&t, "Performance state");
+        assert_eq!((ps.current.as_str(), ps.minimum.as_str(), ps.average.as_str()), ("P2", "P2", "—"));
+        assert_eq!(group_of(&t, "VRAM usage"), "MEMORY");
+        assert_eq!(group_of(&t, "Intel VRAM usage"), "MEMORY");
+        assert_eq!(group_of(&t, "GPU power limit"), "POWER");
+        assert_eq!(group_of(&t, "Video encoder (NVENC)"), "LOAD");
+        assert_eq!(group_of(&t, "Video decoder (NVDEC)"), "LOAD");
+        assert_eq!(row(&t, "Video").current, "2091 MHz");
+        assert_eq!(row(&t, "Domain type 5").current, "1350 MHz");
+        assert!(!t.rows().iter().any(|r| r.name == "Domain type 31"), "dead domain gets no row");
+        assert!(striped(&t));
     }
 
     #[test]

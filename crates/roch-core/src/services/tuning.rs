@@ -39,7 +39,7 @@
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle, ThreadId};
@@ -77,6 +77,30 @@ pub const DEFAULT_CHANNEL_CAPACITY: usize = 1024;
 const THERMAL_PERIOD: Duration = Duration::from_millis(900);
 
 // ------------------------------------------------------------------ events
+
+/// How much telemetry the polling thread reads on each tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PollMode {
+    /// Hidden/minimised or all live readouts off: zero driver calls unless a fan curve or soft
+    /// thermal limit needs a temperature reading.
+    Background = 0,
+    /// Only the main window's live summary strip is visible: read temperature, power, voltage, and
+    /// limiter only, skipping heavy private/supplemental sensor queries.
+    Compact = 1,
+    /// Full telemetry for Telemetry, Fan Control, or V/F Curve windows.
+    Full = 2,
+}
+
+impl PollMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Background,
+            1 => Self::Compact,
+            _ => Self::Full,
+        }
+    }
+}
 
 /// What the service publishes.
 #[derive(Debug, Clone)]
@@ -124,13 +148,13 @@ impl Events {
         }
     }
 
-    fn telemetry(&self, t: &GpuTelemetry) {
+    fn telemetry(&self, t: Arc<GpuTelemetry>) {
         let listeners: Vec<TelemetryFn> =
             self.telemetry.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, f)| f.clone()).collect();
         for f in listeners {
-            f(t);
+            f(&t);
         }
-        self.send_with(|| ServiceEvent::Telemetry(Arc::new(t.clone())));
+        self.send_with(|| ServiceEvent::Telemetry(Arc::clone(&t)));
     }
 
     fn send_with(&self, make: impl FnOnce() -> ServiceEvent) {
@@ -363,7 +387,7 @@ struct EngineState {
     /// (or what a lever taken over from an earlier run was recorded with). The record a new run
     /// reads is built from this, never from the editor, which can hold values not yet written.
     levers_written: TuningProfile,
-    latest: Option<GpuTelemetry>,
+    latest: Option<Arc<GpuTelemetry>>,
     observed_max_voltage_mv: i32,
     observed_max_boosted_voltage_mv: i32,
     nvvdd_default_max_mv: i32,
@@ -996,7 +1020,7 @@ struct Inner {
     state: Mutex<EngineState>,
     gpu_index: AtomicUsize,
     history: TelemetryHistory,
-    background_mode: AtomicBool,
+    poll_mode: AtomicU8,
     events: Events,
 }
 
@@ -1011,18 +1035,39 @@ impl Inner {
             // `select_gpu` moves the index under the driver lock, so reading it under the same lock
             // guarantees this sample belongs to the selected card.
             let gpu = self.gpu();
-            let t = drv.backend.read_telemetry(gpu)?;
+            let t = Arc::new(drv.backend.read_telemetry(gpu)?);
             {
                 let mut st = lock(&self.state);
-                st.latest = Some(t.clone());
+                st.latest = Some(Arc::clone(&t));
                 st.note_voltage_observation(t.voltage_mv, t.gpu_load_percent);
             }
-            self.history.add(t.clone());
+            self.history.add_arc(Arc::clone(&t));
             (gpu, t)
         };
         self.run_fan_curve(gpu, &t);
         self.run_soft_thermal(gpu, &t, true);
-        self.events.telemetry(&t);
+        self.events.telemetry(t);
+        self.run_other_fan_curves(gpu);
+        Ok(())
+    }
+
+    /// Lightweight tick when only the main window's live summary strip is visible: avoids heavy
+    /// private power-rail, thermal-slot, memory-chip, utilization, VRAM, fan, and supplemental
+    /// calls so GPU driver lock time during gaming stays minimal.
+    fn poll_compact(&self) -> Result<()> {
+        let (gpu, t) = {
+            let mut drv = lock(&self.driver);
+            let gpu = self.gpu();
+            let t = Arc::new(drv.backend.read_compact_telemetry(gpu)?);
+            {
+                let mut st = lock(&self.state);
+                st.latest = Some(Arc::clone(&t));
+            }
+            (gpu, t)
+        };
+        self.run_fan_curve(gpu, &t);
+        self.run_soft_thermal(gpu, &t, true);
+        self.events.telemetry(t);
         self.run_other_fan_curves(gpu);
         Ok(())
     }
@@ -1248,10 +1293,12 @@ impl Inner {
             if stop {
                 break;
             }
-            let background = self.background_mode.load(Ordering::SeqCst);
+            let mode = PollMode::from_u8(self.poll_mode.load(Ordering::SeqCst));
             // A backend that panics must not take the loop with it (the C# caught everything).
-            let r = catch_unwind(AssertUnwindSafe(|| {
-                if background { self.poll_background() } else { self.poll_foreground() }
+            let r = catch_unwind(AssertUnwindSafe(|| match mode {
+                PollMode::Background => self.poll_background(),
+                PollMode::Compact => self.poll_compact(),
+                PollMode::Full => self.poll_foreground(),
             }));
             match r {
                 Ok(Ok(())) => {}
@@ -1304,7 +1351,7 @@ impl TuningService {
                 state: Mutex::new(EngineState::new()),
                 gpu_index: AtomicUsize::new(0),
                 history: TelemetryHistory::new(history_seconds),
-                background_mode: AtomicBool::new(false),
+                poll_mode: AtomicU8::new(PollMode::Full as u8),
                 events: Events::default(),
             }),
             poll: Mutex::new(None),
@@ -1576,7 +1623,7 @@ impl TuningService {
 
     /// Latest foreground telemetry sample.
     pub fn latest(&self) -> Option<GpuTelemetry> {
-        self.state().latest.clone()
+        self.state().latest.as_deref().cloned()
     }
 
     pub fn history(&self) -> &TelemetryHistory {
@@ -2201,12 +2248,20 @@ impl TuningService {
 
     /// Read what the driver currently has, as a profile (seeds the sliders on launch).
     pub fn read_current_as_profile(&self) -> Result<TuningProfile> {
+        self.read_current_as_profile_and_state().map(|(profile, _)| profile)
+    }
+
+    /// Read what the driver currently has as both a [`TuningProfile`] and the underlying
+    /// [`GpuTuningState`], avoiding a second driver round-trip on launch when the caller also
+    /// inspects live levers on the card.
+    pub fn read_current_as_profile_and_state(&self) -> Result<(TuningProfile, GpuTuningState)> {
         let mut drv = lock(&self.inner.driver);
         let gpu = self.gpu();
         let holding = drv.thermal.ctl.is_holding();
         let folded_cap = drv.thermal.folded_cap_mv();
         let b = drv.backend.as_mut();
-        let mut s = b.read_tuning_state(gpu)?;
+        let raw_state = b.read_tuning_state(gpu)?;
+        let mut s = raw_state.clone();
         // Nor is the cap gone while the ceiling stands in for it: show the user's cap.
         let lk = if folded_cap > 0 { folded_cap } else { b.read_voltage_lock_mv(gpu) };
         let st = self.state();
@@ -2217,7 +2272,7 @@ impl TuningService {
         }
         let soft_thermal_limit_c = st.applied.as_ref().map(|a| a.soft_thermal_limit_c).unwrap_or(0);
         let percent = c.voltage_style == VoltageControlStyle::Percent;
-        Ok(TuningProfile {
+        let profile = TuningProfile {
             name: "Current".into(),
             xoc_armed: if percent && c.can_lock_clocks && (s.locked_clock_min_mhz > 0 || s.locked_clock_max_mhz > 0) {
                 XocLever::CLOCK_RANGE
@@ -2275,7 +2330,8 @@ impl TuningService {
             // Not a driver setting, so the card cannot report it: the one this run is enforcing.
             soft_thermal_limit_c,
             ..TuningProfile::default()
-        })
+        };
+        Ok((profile, raw_state))
     }
 
     // ------------------------------------------------------------------ fans
@@ -2415,15 +2471,12 @@ impl TuningService {
 
     // ------------------------------------------------------------------ polling
 
-    /// Set while no window of ours is on screen (minimised to tray, monitor closed). The poll then
-    /// does the least work that still keeps a fan curve running, and no driver call at all when no
-    /// curve is active — a full sample is ~13 ms of synchronous NVAPI work.
-    pub fn set_background_mode(&self, on: bool) {
-        let was = self.inner.background_mode.swap(on, Ordering::SeqCst);
-        // Leaving the background: take the first full sample now instead of up to an interval
-        // later. (`try_lock`: never wait behind a stop that is waiting on the driver.)
-        if was
-            && !on
+    /// Set how much telemetry each poll tick collects (`Background`, `Compact`, or `Full`).
+    /// Wakes the polling thread immediately when moving to a more detailed mode so a freshly
+    /// opened window does not wait a full interval for its first reading.
+    pub fn set_poll_mode(&self, mode: PollMode) {
+        let was = PollMode::from_u8(self.inner.poll_mode.swap(mode as u8, Ordering::SeqCst));
+        if (mode as u8) > (was as u8)
             && let Ok(poll) = self.poll.try_lock()
             && let Some(p) = poll.as_ref()
         {
@@ -2431,8 +2484,19 @@ impl TuningService {
         }
     }
 
+    pub fn poll_mode(&self) -> PollMode {
+        PollMode::from_u8(self.inner.poll_mode.load(Ordering::SeqCst))
+    }
+
+    /// Set while no window of ours is on screen (minimised to tray, monitor closed). The poll then
+    /// does the least work that still keeps a fan curve running, and no driver call at all when no
+    /// curve is active — a full sample is ~13 ms of synchronous NVAPI work.
+    pub fn set_background_mode(&self, on: bool) {
+        self.set_poll_mode(if on { PollMode::Background } else { PollMode::Full });
+    }
+
     pub fn background_mode(&self) -> bool {
-        self.inner.background_mode.load(Ordering::SeqCst)
+        self.poll_mode() == PollMode::Background
     }
 
     pub fn is_polling(&self) -> bool {
@@ -2449,6 +2513,7 @@ impl TuningService {
         let interval = Duration::from_millis(interval_ms);
         let handle = thread::Builder::new()
             .name("RochGPU poll".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 inner.poll_loop(interval, cancel_rx);
                 let _ = done_tx.send(());

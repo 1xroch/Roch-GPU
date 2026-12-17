@@ -175,11 +175,18 @@ fn read_values(root: winreg::RegKey, fonts_dir: &Path) -> Vec<(String, String)> 
 
 #[cfg(windows)]
 pub fn installed_families() -> Vec<Family> {
-    let system_dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
-    let user_dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Fonts");
-    let mut entries = read_values(winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE), &system_dir);
-    entries.extend(read_values(winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER), &user_dir));
-    families_from_entries(&entries, &system_dir)
+    static CACHE: std::sync::OnceLock<Vec<Family>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let system_dir =
+                PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
+            let user_dir =
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Fonts");
+            let mut entries = read_values(winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE), &system_dir);
+            entries.extend(read_values(winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER), &user_dir));
+            families_from_entries(&entries, &system_dir)
+        })
+        .clone()
 }
 
 /// Group `fc-list --format '%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n'` into families. Pure,
@@ -227,15 +234,20 @@ pub fn families_from_fc_list(listing: &str) -> Vec<Family> {
 
 #[cfg(not(windows))]
 pub fn installed_families() -> Vec<Family> {
-    let listing = std::process::Command::new("fc-list")
-        .env("LC_ALL", "C")
-        .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
-    families_from_fc_list(&listing)
+    static CACHE: std::sync::OnceLock<Vec<Family>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let listing = std::process::Command::new("fc-list")
+                .env("LC_ALL", "C")
+                .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            families_from_fc_list(&listing)
+        })
+        .clone()
 }
 
 /// The system's own faces, by fontconfig's reckoning: its monospace, regular and bold, and whichever

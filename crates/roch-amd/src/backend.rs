@@ -147,8 +147,8 @@ pub fn infer_fan_mode(temps: &[i32], speeds: &[i32], temp_defaults: &[i32], spee
 }
 
 /// `DEV_xxxx&SUBSYS_ssssvvvv&REV_rr` (case-insensitive), first match anywhere in the PnP string.
-/// Returns (device id, subsystem vendor, revision).
-fn parse_pnp_identity(pnp: &str) -> Option<(i32, i32, i32)> {
+/// Returns (device id, subsystem device, subsystem vendor, revision).
+fn parse_pnp_identity(pnp: &str) -> Option<(i32, i32, i32, i32)> {
     fn hex(b: &[u8]) -> Option<i32> {
         if b.is_empty() || !b.iter().all(u8::is_ascii_hexdigit) {
             return None;
@@ -171,7 +171,7 @@ fn parse_pnp_identity(pnp: &str) -> Option<(i32, i32, i32)> {
             continue;
         }
         i += 8;
-        let Some(_subsys_device) = b.get(i..i + 4).and_then(hex) else { continue };
+        let Some(subsys_device) = b.get(i..i + 4).and_then(hex) else { continue };
         i += 4;
         let Some(board_vendor) = b.get(i..i + 4).and_then(hex) else { continue };
         i += 4;
@@ -180,7 +180,7 @@ fn parse_pnp_identity(pnp: &str) -> Option<(i32, i32, i32)> {
         }
         i += 5;
         let Some(rev) = b.get(i..i + 2).and_then(hex) else { continue };
-        return Some((dev, board_vendor, rev));
+        return Some((dev, subsys_device, board_vendor, rev));
     }
     None
 }
@@ -419,7 +419,7 @@ impl AmdBackend {
             let driver_version = self.read_driver_version(&c_str(&ai.str_driver_path));
             let vram_megabytes = self.read_vram_megabytes(ai.i_adapter_index);
             let bios_version = self.read_bios_version(ai.i_adapter_index);
-            let board_vendor = identity.map(|(_, v, _)| GpuIdentity::board_vendor(v)).unwrap_or_default();
+            let board_vendor = identity.map(|(_, _, v, _)| GpuIdentity::board_vendor(v)).unwrap_or_default();
             self.devices.push(GpuDevice {
                 pci_bus: u32::try_from(ai.i_bus_number).ok(),
                 board_vendor,
@@ -840,8 +840,9 @@ impl GpuBackend for AmdBackend {
         let Some(device) = self.devices.get(gpu).cloned() else { return GpuGraphicsInfo::default() };
         let identity = self.pnp_ids.get(gpu).and_then(|p| parse_pnp_identity(p));
         let device_id = identity.map_or(0, |i| i.0);
-        let board_vendor = identity.map_or(0, |i| i.1);
-        let revision = identity.map_or(-1, |i| i.2);
+        let subsys_device = identity.map_or(0, |i| i.1);
+        let board_vendor = identity.map_or(0, |i| i.2);
+        let revision = identity.map_or(-1, |i| i.3);
         let (memory_type, memory_vendor) = match self.adapter(gpu) {
             Ok(a) => self.read_memory_identity(a),
             Err(_) => (String::new(), String::new()),
@@ -864,14 +865,30 @@ impl GpuBackend for AmdBackend {
         // Device plus revision identifies the exact silicon cut. Unknown cards keep those fields
         // empty rather than borrowing a neighbouring model's unit counts.
         let navi48 = device_id == 0x7550 && revision == 0xC0;
+        let navi31 = device_id == 0x744C;
         let pick = |s: &str| if navi48 { s.to_string() } else { String::new() };
+        let pci_id = if device_id > 0 { 0x1002u32 | ((device_id as u32) << 16) } else { 0 };
+        let subsys = if board_vendor > 0 { (board_vendor as u32) | ((subsys_device as u32) << 16) } else { 0 };
         GpuGraphicsInfo {
             board_manufacturer: GpuIdentity::board_vendor(board_vendor),
-            code_name: pick("Navi 48"),
+            code_name: if navi48 {
+                "Navi 48".into()
+            } else if navi31 {
+                "Navi 31".into()
+            } else {
+                String::new()
+            },
             revision: if revision >= 0 { format!("{revision:02X}") } else { String::new() },
+            device_id: GpuIdentity::device_id_text(pci_id, subsys),
             cores: pick("4096"),
             rops_tmus: pick("128 / 256"),
-            technology: pick("4 nm"),
+            technology: if navi48 {
+                "4 nm".into()
+            } else if navi31 {
+                "5 nm".into()
+            } else {
+                String::new()
+            },
             memory_type: if !memory_type.is_empty() { memory_type } else { pick("GDDR6") },
             memory_vendor,
             bus_width: pick("256 bits"),
@@ -1055,6 +1072,57 @@ impl GpuBackend for AmdBackend {
                 edge.is_finite().then_some(edge)
             });
         Ok(GpuTelemetry { temperature_c: edge.unwrap_or(f64::NAN), ..GpuTelemetry::default() })
+    }
+
+    /// Lightweight main-window sample: extracts only edge temperature, board/ASIC/GFX watts,
+    /// voltage, and throttler flags from one PMLog read, skipping ADLX COM queries and full
+    /// telemetry mapping.
+    fn read_compact_telemetry(&mut self, gpu: usize) -> Result<GpuTelemetry> {
+        let context = self.live()?;
+        let adapter = self.adapter(gpu)?;
+        let from_map = |m: &HashMap<i32, f64>| -> (f64, f64, f64, f64) {
+            let temp = m.get(&pm_log::TEMPERATURE_EDGE).copied().unwrap_or(f64::NAN);
+            let watts = m
+                .get(&pm_log::BOARD_POWER_W)
+                .or_else(|| m.get(&pm_log::ASIC_POWER_W))
+                .or_else(|| m.get(&pm_log::GFX_POWER_W))
+                .copied()
+                .unwrap_or(f64::NAN);
+            let voltage = m.get(&pm_log::GFX_VOLTAGE_MV).copied().unwrap_or(f64::NAN);
+            let throttler = m.get(&pm_log::THROTTLER_STATUS).copied().unwrap_or(f64::NAN);
+            (temp, watts, voltage, throttler)
+        };
+        let (mut temp, mut watts, mut voltage, mut throttler) =
+            self.stream(gpu).map(|s| from_map(&s.sample())).unwrap_or((f64::NAN, f64::NAN, f64::NAN, f64::NAN));
+        if !temp.is_finite() {
+            let query = need(self.api()?.new_query_pm_log_data_get, "ADL2_New_QueryPMLogData_Get")?;
+            let mut buf = [0i32; PM_LOG_BYTES / 4];
+            // SAFETY: `buf` is the full zeroed ADLPMLogDataOutput.
+            if unsafe { query(context, adapter, buf.as_mut_ptr().cast()) } == ADL_OK {
+                let pick = |id: i32| {
+                    let v = pm_value(&buf, id);
+                    v.is_finite().then_some(v)
+                };
+                temp = pick(pm_log::TEMPERATURE_EDGE).unwrap_or(f64::NAN);
+                watts = pick(pm_log::BOARD_POWER_W)
+                    .or_else(|| pick(pm_log::ASIC_POWER_W))
+                    .or_else(|| pick(pm_log::GFX_POWER_W))
+                    .unwrap_or(f64::NAN);
+                voltage = pick(pm_log::GFX_VOLTAGE_MV).unwrap_or(f64::NAN);
+                throttler = pick(pm_log::THROTTLER_STATUS).unwrap_or(f64::NAN);
+            }
+            if !temp.is_finite() {
+                (temp, watts, voltage, throttler) = from_map(&self.stream_sample(gpu));
+            }
+        }
+        let limit_reason = if throttler.is_finite() { throttle_text(throttler) } else { "Unavailable".into() };
+        Ok(GpuTelemetry {
+            temperature_c: temp,
+            power_watts: if watts.is_finite() { watts } else { 0.0 },
+            voltage_mv: voltage,
+            limit_reason,
+            ..GpuTelemetry::default()
+        })
     }
 
     fn read_tuning_state(&mut self, gpu: usize) -> Result<GpuTuningState> {
@@ -1342,9 +1410,9 @@ mod tests {
     #[test]
     fn pnp_identity() {
         let pnp = r"PCI\VEN_1002&DEV_7550&SUBSYS_24221DA2&REV_C0\6&1A2B3C4D&0&00000019";
-        assert_eq!(parse_pnp_identity(pnp), Some((0x7550, 0x1DA2, 0xC0)));
-        assert_eq!(parse_pnp_identity(&pnp.to_lowercase()), Some((0x7550, 0x1DA2, 0xC0)), "case-insensitive");
-        assert_eq!(parse_pnp_identity("DEV_75&DEV_7480&SUBSYS_00000000&REV_C7"), Some((0x7480, 0, 0xC7)));
+        assert_eq!(parse_pnp_identity(pnp), Some((0x7550, 0x2422, 0x1DA2, 0xC0)));
+        assert_eq!(parse_pnp_identity(&pnp.to_lowercase()), Some((0x7550, 0x2422, 0x1DA2, 0xC0)), "case-insensitive");
+        assert_eq!(parse_pnp_identity("DEV_75&DEV_7480&SUBSYS_00000000&REV_C7"), Some((0x7480, 0, 0, 0xC7)));
         assert_eq!(parse_pnp_identity("PCI\\VEN_1002&DEV_7550&REV_C0"), None);
         assert_eq!(parse_pnp_identity(""), None);
         assert_eq!(parse_pnp_identity("DEV_"), None);

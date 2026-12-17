@@ -27,7 +27,7 @@ pub struct Tray {
 /// picking rather than downscaling the 256 px PNG. Falls back to the PNG.
 fn tray_icon_image() -> Option<Icon> {
     let ico = super::assets::ICO;
-    let rgba = super::assets::ico_frame_rgba(ico, 16).or_else(|| super::assets::png_rgba(super::assets::ICON_PNG))?;
+    let rgba = super::assets::ico_frame_rgba(ico, 16).or_else(|| super::assets::ico_frame_rgba(ico, 48))?;
     Icon::from_rgba(rgba.0, rgba.1, rgba.2).ok()
 }
 

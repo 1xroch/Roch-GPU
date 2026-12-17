@@ -333,6 +333,9 @@ impl SettingsWindow {
         section(ui, "Main window");
         ui.checkbox(&mut p.show_gpu_details, "Show GPU information details");
         ui.checkbox(&mut p.show_applied_summary, "Show applied settings summary");
+        ui.checkbox(&mut p.show_main_gpu_temp, "Show GPU temperature");
+        ui.checkbox(&mut p.show_main_gpu_power, "Show GPU power");
+        ui.checkbox(&mut p.show_main_gpu_voltage, "Show GPU voltage");
         section(ui, "Panels");
         hint(ui, "Top to bottom. Use the arrows to change the order.");
         let mut movement = None;

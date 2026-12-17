@@ -7,12 +7,13 @@
 //! then each open child window as an immediate viewport, then any modal dialog.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, IconData, TextureHandle, ViewportCommand, vec2};
-use roch_core::services::ServiceEvent;
+use roch_core::services::{PollMode, ServiceEvent};
 
 use super::bench::{self, Bench};
 use super::native;
@@ -43,7 +44,7 @@ impl Worker {
     fn start(shared: Shared, ctx: Context) -> Worker {
         let (jobs, rx) = channel::<Job>();
         let (tx, done) = channel::<Outcome>();
-        let _ = std::thread::Builder::new().name("RochGPU worker".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("RochGPU worker".into()).stack_size(256 * 1024).spawn(move || {
             for job in rx {
                 let outcome = job.run(&shared);
                 if tx.send(outcome).is_err() {
@@ -81,11 +82,17 @@ pub struct RochApp {
     pending_preferences_save: Option<Instant>,
     last_system_check: Instant,
     last_position_sample: Instant,
+    last_main_outer: Option<egui::Rect>,
     sampled_positions: BTreeMap<String, (i32, i32)>,
     root_position_restored: bool,
     window_maintenance: native::WindowMaintenance,
     settings_window: Option<SettingsWindow>,
     content_width: f32,
+    clear_color: [f32; 4],
+    poll_mode_shared: Arc<AtomicU8>,
+    minimized_no_tray: bool,
+    startup_trimmed: bool,
+    started_at: Instant,
     icon: Arc<IconData>,
     icon_tex: Option<TextureHandle>,
     events: Receiver<ServiceEvent>,
@@ -138,18 +145,52 @@ impl RochApp {
         crate::trace!("app: fonts + theme");
 
         let events = shared.service.subscribe();
-        // Wake the UI for each sample; the sample itself travels through `events`. The short
-        // delay lets a window's own per-sample read (a `Tap`, which wakes on its own as soon as
-        // it is done) land in the same frame instead of a second one.
+        let initial_mode = if !minimized
+            && prefs.panels.iter().any(|p| p.key == "tuning" && p.visible)
+            && (prefs.show_main_gpu_temp || prefs.show_main_gpu_power || prefs.show_main_gpu_voltage)
+        {
+            PollMode::Compact
+        } else {
+            PollMode::Background
+        };
+        let poll_mode_shared = Arc::new(AtomicU8::new(initial_mode as u8));
+        // Wake the UI for each sample; the sample itself travels through `events`. In Compact mode
+        // (only the main window's temp/power/voltage strip visible), skip waking OpenGL when none
+        // of the displayed numbers or limiter text changed — zero SwapBuffers while idle/gaming.
         let wake = ctx.clone();
-        shared.service.add_telemetry_listener(move |_| super::wake(&wake, SAMPLE_COALESCE));
+        let wake_mode = Arc::clone(&poll_mode_shared);
+        let last_compact: Mutex<Option<(i32, i32, i32, String)>> = Mutex::new(None);
+        let first_sample = AtomicBool::new(true);
+        shared.service.add_telemetry_listener(move |t| {
+            let mode = wake_mode.load(Ordering::Relaxed);
+            if mode == PollMode::Background as u8 {
+                return;
+            }
+            if mode == PollMode::Compact as u8 {
+                let q = |v: f64| if v.is_finite() { v.round() as i32 } else { i32::MIN };
+                let volt = if t.voltage_mv.is_finite() { t.voltage_mv } else { t.nvvdd_mv };
+                let key = (q(t.temperature_c), q(t.power_watts), q(volt), t.limit_reason.clone());
+                let mut prev = last_compact.lock().unwrap_or_else(|e| e.into_inner());
+                if prev.as_ref() == Some(&key) {
+                    return;
+                }
+                *prev = Some(key);
+            } else if let Ok(mut prev) = last_compact.lock() {
+                *prev = None;
+            }
+            // Repaint immediately on the very first telemetry sample after launch so live
+            // Temp/Power/Voltage values appear without waiting for the 30 ms coalescing window.
+            if first_sample.swap(false, Ordering::Relaxed) {
+                wake.request_repaint();
+            } else {
+                super::wake(&wake, SAMPLE_COALESCE);
+            }
+        });
         // And for each log line: the software temperature limit logs every ceiling it moves, also
         // while no sample is being taken, and the limiter line shows it.
         let wake = ctx.clone();
         shared.service.add_log_listener(move |_| super::wake(&wake, SAMPLE_COALESCE));
-        // The monitor starts closed, so the poll starts in the background (no driver call unless a
-        // fan curve needs a temperature).
-        shared.service.set_background_mode(true);
+        shared.service.set_poll_mode(initial_mode);
         let interval = u64::from(prefs.refresh_ms);
         if let Err(e) = shared.service.start_polling(interval) {
             shared.log(&format!("Polling could not start: {e}"));
@@ -159,6 +200,7 @@ impl RochApp {
         let tray = if minimized { Tray::new(&ctx) } else { None };
         let worker = Worker::start(shared.clone(), ctx.clone());
         let auto_monitor = shared.settings().auto_open_monitor;
+        let clear_color = theme::Palette::from_preferences(&prefs, dark).bg.to_normalized_gamma_f32();
         // The benchmark only ever drives the simulated GPU.
         let bench = crate::trace::bench().filter(|_| shared.service.backend_name() == "Simulated GPU").map(Bench::new);
         let mut app = Self {
@@ -171,11 +213,17 @@ impl RochApp {
             pending_preferences_save: None,
             last_system_check: Instant::now(),
             last_position_sample: Instant::now(),
+            last_main_outer: None,
             sampled_positions: BTreeMap::new(),
             root_position_restored: false,
             window_maintenance: native::WindowMaintenance::default(),
             settings_window: None,
             content_width: main_window::WIDTH,
+            clear_color,
+            poll_mode_shared,
+            minimized_no_tray: false,
+            startup_trimmed: false,
+            started_at: Instant::now(),
             icon: super::assets::window_icon(),
             icon_tex: super::assets::icon_texture(&ctx),
             events,
@@ -237,10 +285,13 @@ impl RochApp {
         self.xoc = None;
         self.info_window = None;
         self.settings_window = None;
-        self.update_poll_detail();
         self.hidden = true;
+        self.update_poll_detail();
         #[cfg(windows)]
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            native::trim_working_set();
+        }
         // A few frames on: the child windows only close on a frame, which a window out of sight does
         // not get, and at startup the window to move does not exist yet.
         #[cfg(not(windows))]
@@ -282,21 +333,38 @@ impl RochApp {
             }
             if h.fan {
                 self.fan = Some(FanWindow::default());
-                self.update_poll_detail();
             }
+            self.update_poll_detail();
         }
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
-    /// Any window showing live readings keeps the poll in the foreground; with none open the poll
-    /// makes no driver call at all unless a fan curve needs a temperature.
+    fn main_shows_telemetry(&self) -> bool {
+        self.prefs.panels.iter().any(|p| p.key == "tuning" && p.visible)
+            && (self.prefs.show_main_gpu_temp || self.prefs.show_main_gpu_power || self.prefs.show_main_gpu_voltage)
+    }
+
+    /// Three-tier polling detail:
+    /// - `Full` when Telemetry, Fan Control, or V/F Curve windows are open.
+    /// - `Compact` when only the main window is visible and displays Temp/Power/Voltage.
+    /// - `Background` when hidden/minimized or all live readouts are off (zero driver calls unless
+    ///   a fan curve or soft thermal limit needs a temperature reading).
     fn update_poll_detail(&mut self) {
-        let paused = self.monitor.is_none() && self.fan.is_none();
-        self.shared.service.set_background_mode(paused);
-        if paused {
+        let mode = if self.hidden || self.minimized_no_tray {
+            PollMode::Background
+        } else if self.monitor.is_some() || self.fan.is_some() || self.curve.is_some() {
+            PollMode::Full
+        } else if self.main_shows_telemetry() {
+            PollMode::Compact
+        } else {
+            PollMode::Background
+        };
+        self.poll_mode_shared.store(mode as u8, Ordering::Relaxed);
+        self.shared.service.set_poll_mode(mode);
+        if mode == PollMode::Background {
             // Nothing will refresh these now; don't leave the last sample pretending to be current.
-            self.vm.set_telemetry(None);
+            self.vm.set_telemetry_arc(None);
             if let Some(t) = &mut self.tray {
                 t.set_tooltip("Roch GPU");
             }
@@ -397,14 +465,18 @@ impl RochApp {
                     let s = roch_core::util::dotnet_custom(v, 0, 0);
                     if s == "-0" { "0".to_string() } else { s }
                 };
-                tray.set_tooltip(&format!(
-                    "Roch GPU — {}°C, {} MHz, fan {}%",
-                    n(t.temperature_c),
-                    n(t.core_clock_mhz),
-                    n(t.fan_percent)
-                ));
+                if t.core_clock_mhz > 0.0 {
+                    tray.set_tooltip(&format!(
+                        "Roch GPU — {}°C, {} MHz, fan {}%",
+                        n(t.temperature_c),
+                        n(t.core_clock_mhz),
+                        n(t.fan_percent)
+                    ));
+                } else {
+                    tray.set_tooltip(&format!("Roch GPU — {}°C, {} W", n(t.temperature_c), n(t.power_watts)));
+                }
             }
-            self.vm.set_telemetry(Some((*t).clone()));
+            self.vm.set_telemetry_arc(Some(t));
         }
         // Finished jobs, then newly queued ones.
         for outcome in self.worker.done.try_iter().collect::<Vec<_>>() {
@@ -447,10 +519,13 @@ impl RochApp {
 
     fn handle_action(&mut self, ctx: &Context, action: MainAction) {
         match action {
-            MainAction::OpenCurve => match &mut self.curve {
-                Some(w) => w.focus(),
-                None => self.curve = Some(CurveWindow::default()),
-            },
+            MainAction::OpenCurve => {
+                match &mut self.curve {
+                    Some(w) => w.focus(),
+                    None => self.curve = Some(CurveWindow::default()),
+                }
+                self.update_poll_detail();
+            }
             MainAction::OpenXoc => match &mut self.xoc {
                 Some(w) => w.focus(),
                 None => self.xoc = Some(XocWindow::default()),
@@ -552,6 +627,7 @@ impl RochApp {
             && !win.show(ctx, &mut w)
         {
             self.curve = None;
+            poll_changed = true;
         }
         if let Some(win) = &mut self.fan
             && !win.show(ctx, &mut w)
@@ -601,6 +677,7 @@ impl RochApp {
             self.applied_font = self.prefs.font_family.clone();
         }
         theme::apply(ctx, &self.prefs, self.dark);
+        self.clear_color = theme::Palette::from_preferences(&self.prefs, self.dark).bg.to_normalized_gamma_f32();
         if ctx.zoom_factor() != self.prefs.ui_scale {
             ctx.set_zoom_factor(self.prefs.ui_scale);
         }
@@ -609,6 +686,7 @@ impl RochApp {
         } else {
             egui::WindowLevel::Normal
         }));
+        self.update_poll_detail();
         self.pending_preferences_save = Some(Instant::now());
         ctx.request_repaint();
     }
@@ -642,21 +720,32 @@ impl RochApp {
                 self.window_maintenance.position_restored();
             }
         }
-        // Skip system theme polling while hidden in the tray/scratchpad; restore_from_tray checks
-        // immediately when the window comes back.
-        if self.prefs.theme == ThemeMode::System && !self.hidden {
-            if self.last_system_check.elapsed() >= Duration::from_secs(2) {
-                self.last_system_check = Instant::now();
-                if native::system_dark() != self.dark {
-                    self.apply_preferences(ctx);
-                }
+        // Check Windows dark/light mode when visible without scheduling a continuous idle timer
+        // that would wake OpenGL while gaming.
+        if self.prefs.theme == ThemeMode::System
+            && !self.hidden
+            && self.last_system_check.elapsed() >= Duration::from_secs(2)
+        {
+            self.last_system_check = Instant::now();
+            if native::system_dark() != self.dark {
+                self.apply_preferences(ctx);
             }
-            ctx.request_repaint_after(Duration::from_secs(2));
         }
+        let main_outer = ctx.input(|i| i.viewport().outer_rect);
+        let main_moved = main_outer != self.last_main_outer;
+        let has_children = self.settings_window.is_some()
+            || self.monitor.is_some()
+            || self.info_window.is_some()
+            || self.xoc.is_some()
+            || self.fan.is_some()
+            || self.curve.is_some();
+        let pos_interval = if main_moved { Duration::from_millis(500) } else { Duration::from_secs(5) };
         if !self.hidden
             && self.prefs.remember_positions
-            && self.last_position_sample.elapsed() >= Duration::from_secs(1)
+            && (main_moved || has_children)
+            && self.last_position_sample.elapsed() >= pos_interval
         {
+            self.last_main_outer = main_outer;
             self.last_position_sample = Instant::now();
             let mut open_titles: Vec<&'static str> = Vec::with_capacity(7);
             open_titles.push("Roch GPU");
@@ -801,7 +890,10 @@ impl RochApp {
             Step::Open(Win::Xoc) => self.handle_action(ctx, MainAction::OpenXoc),
             Step::Open(Win::Fan) => self.handle_action(ctx, MainAction::OpenFan),
             Step::Open(Win::Info) => self.handle_action(ctx, MainAction::ToggleInfo),
-            Step::Close(Win::Curve) => self.curve = None,
+            Step::Close(Win::Curve) => {
+                self.curve = None;
+                self.update_poll_detail();
+            }
             Step::Close(Win::Xoc) => self.xoc = None,
             Step::Close(Win::Fan) => {
                 self.fan = None;
@@ -840,6 +932,14 @@ impl eframe::App for RochApp {
             self.tray = Tray::new(ctx);
             crate::trace!("app: tray");
         }
+        if !self.startup_trimmed
+            && self.first_frame_drawn
+            && !self.tray_due
+            && self.started_at.elapsed() >= Duration::from_secs(3)
+        {
+            self.startup_trimmed = true;
+            native::trim_working_set();
+        }
         self.pump(ctx);
         #[cfg(not(windows))]
         self.tend_unseen_windows(ctx);
@@ -850,9 +950,19 @@ impl eframe::App for RochApp {
             self.request_close(ctx);
         }
         // Minimised from the taskbar (Win+D, clicking the button): go to the tray as the WPF
-        // StateChanged handler did.
-        if !self.hidden && ctx.input(|i| i.viewport().minimized) == Some(true) && self.tray.is_some() {
-            self.minimize_to_tray(ctx);
+        // StateChanged handler did, or pause polling + trim RAM if tray creation failed.
+        let is_minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        if !self.hidden && is_minimized {
+            if self.tray.is_some() {
+                self.minimize_to_tray(ctx);
+            } else if !self.minimized_no_tray {
+                self.minimized_no_tray = true;
+                self.update_poll_detail();
+                native::trim_working_set();
+            }
+        } else if self.minimized_no_tray && !is_minimized {
+            self.minimized_no_tray = false;
+            self.update_poll_detail();
         }
     }
 
@@ -908,7 +1018,7 @@ impl eframe::App for RochApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::Palette::from_preferences(&self.prefs, self.dark).bg.to_normalized_gamma_f32()
+        self.clear_color
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -15,10 +15,13 @@ struct Look {
     bold: bool,
     radius: f32,
 }
-static LOOK: std::sync::RwLock<Look> =
-    std::sync::RwLock::new(Look { text_delta: 0.0, row_delta: 0.0, bold: true, radius: 8.0 });
+thread_local! {
+    static LOOK: std::cell::Cell<Look> = const {
+        std::cell::Cell::new(Look { text_delta: 0.0, row_delta: 0.0, bold: true, radius: 8.0 })
+    };
+}
 fn look() -> Look {
-    *LOOK.read().unwrap_or_else(|e| e.into_inner())
+    LOOK.with(std::cell::Cell::get)
 }
 pub fn pitch(base: f32) -> f32 {
     let l = look();
@@ -160,11 +163,11 @@ pub fn regular(size: f32) -> FontId {
     FontId::new((size + look().text_delta).max(8.0), FontFamily::Proportional)
 }
 
-/// Load Consolas (regular and bold) and Segoe UI Symbol from the Windows font folder. egui's own
-/// fonts are not compiled in (~0.7 MB of the exe, and only ever a fallback here): Consolas plus
-/// Segoe UI Symbol cover every glyph the UI draws (° — – … · × − → ↑ ↓, and ◀ ▶ ☀, which only
-/// Segoe UI Symbol has). Should Consolas be missing, the first of Segoe UI, Tahoma and Arial
-/// stands in for it. A file that cannot be read is skipped, never fatal.
+/// Load Consolas (regular and bold) from the Windows font folder. egui's own fonts are not
+/// compiled in (~0.7 MB of the exe, and only ever a fallback here), and UI symbols (gear, nudge
+/// triangles) are drawn with vectors so the 2.4 MiB Segoe UI Symbol font is never read into RAM.
+/// Consolas natively covers every text glyph the UI draws (° — – … · × − → ↑ ↓). Should Consolas
+/// be missing, the first of Segoe UI, Tahoma and Arial stands in for it.
 #[cfg(windows)]
 fn base_fonts(fonts: &mut FontDefinitions) -> BaseFonts {
     let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
@@ -175,14 +178,13 @@ fn base_fonts(fonts: &mut FontDefinitions) -> BaseFonts {
     };
     let regular = load("consolas", "consola.ttf");
     let bold = load("consolas-bold", "consolab.ttf");
-    let symbols = load("segoe-symbol", "seguisym.ttf");
     let stand_in = match regular {
         Some(_) => None,
         None => [("segoe-ui", "segoeui.ttf"), ("tahoma", "tahoma.ttf"), ("arial", "arial.ttf")]
             .into_iter()
             .find_map(|(key, file)| load(key, file)),
     };
-    BaseFonts { regular, bold, symbols, stand_ins: stand_in.into_iter().collect() }
+    BaseFonts { regular, bold, symbols: None, stand_ins: stand_in.into_iter().collect() }
 }
 
 /// The system's monospace by fontconfig's reckoning, in place of Consolas. No font can be assumed on a
@@ -215,14 +217,15 @@ struct BaseFonts {
     stand_ins: Vec<String>,
 }
 
-pub fn install_fonts(ctx: &Context, family: &str) {
+/// Build and cache font definitions for `family`. Safe to run on a background startup thread so
+/// disk font reads overlap with OpenGL/window creation.
+pub fn build_fonts(family: &str) -> FontDefinitions {
     static CACHE: std::sync::Mutex<Option<(String, FontDefinitions)>> = std::sync::Mutex::new(None);
     if let Ok(guard) = CACHE.lock()
         && let Some((cached_family, defs)) = guard.as_ref()
         && cached_family.eq_ignore_ascii_case(family)
     {
-        ctx.set_fonts(defs.clone());
-        return;
+        return defs.clone();
     }
 
     let mut fonts = FontDefinitions::empty();
@@ -253,17 +256,23 @@ pub fn install_fonts(ctx: &Context, family: &str) {
     if let Ok(mut guard) = CACHE.lock() {
         *guard = Some((family.to_string(), fonts.clone()));
     }
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+pub fn install_fonts(ctx: &Context, family: &str) {
+    ctx.set_fonts(build_fonts(family));
 }
 
 /// Paint everything for the given mode: store the palette and rebuild egui's visuals from it.
 pub fn apply(ctx: &Context, prefs: &Prefs, dark: bool) {
-    *LOOK.write().unwrap_or_else(|e| e.into_inner()) = Look {
-        text_delta: prefs.text_delta,
-        row_delta: prefs.row_delta,
-        bold: prefs.bold_headings,
-        radius: prefs.corner_radius,
-    };
+    LOOK.with(|cell| {
+        cell.set(Look {
+            text_delta: prefs.text_delta,
+            row_delta: prefs.row_delta,
+            bold: prefs.bold_headings,
+            radius: prefs.corner_radius,
+        });
+    });
     preferences::publish(ctx, prefs);
     let p = Palette::from_preferences(prefs, dark);
     ctx.data_mut(|d| d.insert_temp(palette_id(), p));

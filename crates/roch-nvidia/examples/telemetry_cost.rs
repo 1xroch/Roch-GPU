@@ -53,6 +53,7 @@ fn main() {
     });
     println!("-- whole operations");
     time("backend.read_temperature_only", || drop(b.read_temperature_only(0)));
+    time("backend.read_compact_telemetry", || drop(b.read_compact_telemetry(0)));
     time("backend.read_telemetry", || drop(b.read_telemetry(0)));
     time("backend.measure_extra_clocks", || drop(b.measure_extra_clocks(0)));
     time("backend.read_tuning_state", || drop(b.read_tuning_state(0)));

@@ -47,6 +47,50 @@ impl NvidiaBackend {
         Ok(GpuTelemetry { temperature_c: temp, ..GpuTelemetry::default() })
     }
 
+    /// Lightweight sample for the main window's live summary strip (Monitor, Fan, and Curve closed).
+    /// Reads only temperature, cached NVML board power (<1 us), core voltage (NVVDD rail fallback
+    /// only when public voltage is unavailable), and performance limit — skipping private power
+    /// rails, thermal slots, BAR0 memory-chip scans, utilization, VRAM, fans, and supplemental
+    /// queries (~15-25x less GPU driver lock time during gaming).
+    pub(super) fn read_compact_telemetry_impl(&mut self, gpu: usize) -> Result<GpuTelemetry> {
+        self.forget_lock_across_driver_reset();
+        let g = self.gpu(gpu)?;
+
+        let mut temp = f64::NAN;
+        if let Ok(sensors) = nvapi::thermal_settings(g) {
+            for s in sensors {
+                if s.target == TARGET_GPU {
+                    temp = s.current as f64;
+                }
+            }
+        }
+
+        let nvml_index = self.nvml_index_for(gpu);
+        let watts = nvml::power_watts(nvml_index);
+
+        let voltage = nvapi::current_voltage_uv(g).map(|uv| uv as f64 / 1000.0).unwrap_or(f64::NAN);
+        let nvvdd_mv = if voltage.is_nan() {
+            let rail_mask = self.rail_mask_for(gpu, g);
+            private::read_rail_voltages_uv_with_mask(g, rail_mask)
+                .get(&private::RAIL_NVVDD)
+                .map(|&v| v as f64 / 1000.0)
+                .unwrap_or(f64::NAN)
+        } else {
+            f64::NAN
+        };
+
+        let limit = nvapi::performance_limit(g).map(limit_text).unwrap_or_default();
+
+        Ok(GpuTelemetry {
+            temperature_c: temp,
+            power_watts: if watts.is_nan() { 0.0 } else { watts },
+            voltage_mv: voltage,
+            nvvdd_mv,
+            limit_reason: limit,
+            ..GpuTelemetry::default()
+        })
+    }
+
     /// Drop remembered NVML locks and caps when the NVML session has been reopened, which only
     /// happens after a driver reset — and a driver reset clears every lock. Without this the UI
     /// would keep reporting a range or voltage cap nothing is holding.
@@ -68,47 +112,62 @@ impl NvidiaBackend {
         }
     }
 
-    /// Confirm the Blackwell register map (once per RTX 50) and read the hot spot plus GDDR6X/7
-    /// chip temperatures in a single batched `FN_REGISTER_OP` call whenever possible.
-    fn blackwell_hotspot_and_mem_chips(
+    /// Confirm the Blackwell register map (once per RTX 50) and read the Blackwell hot spot plus
+    /// GDDR6X/GDDR7 per-chip temperatures in a single batched `FN_REGISTER_OP` call whenever possible.
+    ///
+    /// On RTX 50 the edge register confirms the register map for both hot spot and memory chips.
+    /// On non-Blackwell GDDR6X/GDDR7 cards (e.g. RTX 4070 Ti) the same per-chip registers are read
+    /// once their hottest chip agrees with NVAPI's memory junction temperature.
+    fn register_hotspot_and_mem_chips(
         &mut self,
         gpu: usize,
         g: GpuHandle,
         gpu_temperature_c: f64,
+        mem_temperature_c: f64,
         want_hotspot: bool,
     ) -> (f64, Vec<SupplementalSensor>) {
-        match self.blackwell_hotspot_map.get(&gpu) {
-            Some(true) => {}
-            Some(false) => return (f64::NAN, Vec::new()), // not an RTX 50
+        let bw_confirmed = match self.blackwell_hotspot_map.get(&gpu) {
+            Some(&confirmed) => confirmed,
             None => {
-                if !private::is_geforce_rtx_50(&self.device_name(gpu)) {
+                if !private::is_geforce_rtx_50(self.device_name(gpu)) {
                     self.blackwell_hotspot_map.insert(gpu, false);
-                    return (f64::NAN, Vec::new());
+                    false
+                } else {
+                    let ok = gpu_temperature_c > 0.0
+                        && private::read_register(g, private::BLACKWELL_EDGE_REGISTER)
+                            .is_ok_and(|edge| private::blackwell_map_confirmed(edge, gpu_temperature_c));
+                    if ok {
+                        self.blackwell_hotspot_map.insert(gpu, true);
+                    }
+                    ok
                 }
-                let confirmed = gpu_temperature_c > 0.0
-                    && private::read_register(g, private::BLACKWELL_EDGE_REGISTER)
-                        .is_ok_and(|edge| private::blackwell_map_confirmed(edge, gpu_temperature_c));
-                if !confirmed {
-                    return (f64::NAN, Vec::new()); // try again next sample
-                }
-                self.blackwell_hotspot_map.insert(gpu, true);
             }
-        }
+        };
+
+        let is_rtx_50 = private::is_geforce_rtx_50(self.device_name(gpu));
+        let want_bw_hotspot = bw_confirmed && want_hotspot;
 
         let state = self.memory_chips.entry(gpu).or_insert_with(|| super::MemoryChipState {
-            supported: nvapi::ram_type(g).is_ok_and(private::memory_reports_chip_temperatures),
+            supported: private::register_reads_available()
+                && nvapi::ram_type(g).is_ok_and(private::memory_reports_chip_temperatures),
             ..Default::default()
         });
-        if state.supported && state.layout.partitions.is_empty() {
+        if bw_confirmed {
+            state.confirmed = true;
+        }
+        // On RTX 50 wait for the Blackwell edge check before touching GDDR chip registers; on
+        // older GDDR6X/GDDR7 cards confirm directly against NVAPI's memory junction temperature.
+        let allow_mem_chips = state.supported && (!is_rtx_50 || bw_confirmed);
+        if allow_mem_chips && state.layout.partitions.is_empty() {
             let registers = private::memory_layout_registers();
             state.layout = private::memory_layout(private::register_snapshot(g, &registers));
         }
 
         let mut regs = Vec::new();
-        if want_hotspot {
+        if want_bw_hotspot {
             regs.push(private::BLACKWELL_HOTSPOT_REGISTER);
         }
-        let read_chips = state.supported && !state.layout.partitions.is_empty();
+        let read_chips = allow_mem_chips && !state.layout.partitions.is_empty();
         if read_chips {
             regs.extend(private::memory_chip_registers(&state.layout));
         }
@@ -117,7 +176,7 @@ impl NvidiaBackend {
         }
 
         let snap = private::register_snapshot(g, &regs);
-        let hotspot = if want_hotspot {
+        let hotspot = if want_bw_hotspot {
             snap(private::BLACKWELL_HOTSPOT_REGISTER)
                 .and_then(|raw| private::blackwell_hotspot(raw, gpu_temperature_c))
                 .unwrap_or(f64::NAN)
@@ -126,6 +185,13 @@ impl NvidiaBackend {
         };
         let sensors = if read_chips {
             let chips = private::read_memory_chips(&state.layout, &snap);
+            if !state.confirmed {
+                if private::memory_chips_match_junction(&chips, mem_temperature_c) {
+                    state.confirmed = true;
+                } else {
+                    return (hotspot, Vec::new());
+                }
+            }
             private::chip_rows(&chips, &mut state.backs_differ)
                 .into_iter()
                 .map(|(id, name, celsius)| SupplementalSensor::new(format!("nv:memchip-{id}"), name, "°C", celsius))
@@ -140,9 +206,9 @@ impl NvidiaBackend {
         self.forget_lock_across_driver_reset();
         let g = self.gpu(gpu)?;
 
-        // Measured rail currents: one private call, caching the winning payload shape per GPU.
-        let shape_hint = self.power_rail_shape.entry(gpu).or_insert(None);
-        let rails = private::read_power_rails_cached(g, shape_hint);
+        // Measured power-monitor rails: one private call, caching the winning (shape, mask) per GPU.
+        let probe_hint = self.power_rail_probe.entry(gpu).or_insert(None);
+        let rails = private::read_power_rails_cached(g, probe_hint);
         let rail_amps: Vec<f64> = rails.iter().map(|r| r.milliamps as f64 / 1000.0).collect();
         let rail_volts: Vec<f64> = rails.iter().map(|r| r.microvolts as f64 / 1_000_000.0).collect();
 
@@ -170,7 +236,7 @@ impl NvidiaBackend {
         let mask = *self.thermal_mask.entry(gpu).or_insert_with(|| private::probe_mask(g));
         if mask != 0 {
             let slots = private::read_thermal_slots(g, mask);
-            let (hs, mj) = private::interpret(&self.device_name(gpu), &slots);
+            let (hs, mj) = private::interpret(self.device_name(gpu), &slots);
             if !hs.is_nan() {
                 hotspot = hs;
             }
@@ -178,16 +244,18 @@ impl NvidiaBackend {
                 mem_temp = mj;
             }
         }
-        let (bw_hotspot, mem_chip_sensors) = self.blackwell_hotspot_and_mem_chips(gpu, g, temp, hotspot.is_nan());
+        let (bw_hotspot, mem_chip_sensors) =
+            self.register_hotspot_and_mem_chips(gpu, g, temp, mem_temp, hotspot.is_nan());
         if hotspot.is_nan() {
             hotspot = bw_hotspot;
         }
 
         let voltage = nvapi::current_voltage_uv(g).map(|uv| uv as f64 / 1000.0).unwrap_or(f64::NAN);
 
-        // Board watts and current PCIe link in one NVML lock/handle lookup.
+        // Board watts, active power limit, NVENC/NVDEC load, and PCIe link in one NVML lock/lookup.
         let nvml_index = self.nvml_index_for(gpu);
-        let (watts, pcie) = nvml::telemetry_snapshot(nvml_index);
+        let nvml_snap = nvml::telemetry_snapshot(nvml_index);
+        let watts = nvml_snap.power_watts;
 
         // Measured per-rail voltages (reusing the cached rail mask so VOLT_RAILS_GET_INFO is skipped).
         let rail_mask = self.rail_mask_for(gpu, g);
@@ -242,7 +310,10 @@ impl NvidiaBackend {
                 memory,
                 clocks: clocks.as_deref(),
                 limit_flags,
-                pcie: Some(pcie),
+                pcie: Some(nvml_snap.pcie),
+                power_limit_watts: Some(nvml_snap.power_limit_watts),
+                encoder_util: Some(nvml_snap.encoder_util),
+                decoder_util: Some(nvml_snap.decoder_util),
                 skip_thermal_limit,
             },
         );

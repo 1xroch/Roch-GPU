@@ -314,10 +314,21 @@ fn pcie_link(device: &Path) -> (i32, i32) {
     (generation, width)
 }
 
-/// "samsung" → "Samsung". The driver prints the vendor in lower case.
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+/// Normalize sysfs `mem_info_vram_vendor` strings to match Roch Viewer and NVAPI naming.
+fn format_memory_vendor(text: &str) -> String {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "unknown" => String::new(),
+        "samsung" => "Samsung".into(),
+        "hynix" | "sk hynix" => "SK hynix".into(),
+        "micron" => "Micron".into(),
+        "elpida" => "Elpida".into(),
+        "qimonda" => "Qimonda".into(),
+        _ => {
+            let trimmed = text.trim();
+            let mut chars = trimmed.chars();
+            chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+        }
+    }
 }
 
 impl AmdgpuBackend {
@@ -752,7 +763,9 @@ impl GpuBackend for AmdgpuBackend {
         let metrics = card.read_metrics().unwrap_or_default();
         let (generation, lanes) = pcie_link(&card.dir);
         GpuGraphicsInfo {
-            memory_vendor: read_text(&card.attr("mem_info_vram_vendor")).map(|v| capitalized(&v)).unwrap_or_default(),
+            memory_vendor: read_text(&card.attr("mem_info_vram_vendor"))
+                .map(|v| format_memory_vendor(&v))
+                .unwrap_or_default(),
             tdp: GpuIdentity::watts_text(card.hw_scaled("power1_cap_default", 1e6)),
             bus_interface: GpuIdentity::pcie_bus_interface(
                 generation,

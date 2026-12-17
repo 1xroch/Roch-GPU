@@ -49,11 +49,7 @@ impl GpuGraphicsInfo {
             board_manufacturer: device.board_vendor.clone(),
             bios_version: device.bios_version.clone(),
             bus_address: device.bus_id.clone(),
-            memory_size: if device.vram_megabytes > 0 {
-                format_gb(device.vram_megabytes as f64 / 1024.0)
-            } else {
-                String::new()
-            },
+            memory_size: if device.vram_megabytes > 0 { format_vram_gb(device.vram_megabytes) } else { String::new() },
             driver_version: device.driver_version.clone(),
             driver_date: windows_display_identity::driver_date(&device.vendor, &device.driver_version),
             ..Default::default()
@@ -62,6 +58,14 @@ impl GpuGraphicsInfo {
 
     /// The same field order as Roch Viewer's System Info / Graphics section.
     pub fn rows(&self) -> Vec<GpuGraphicsRow> {
+        let bus_interface = {
+            let trimmed = self.bus_interface.trim();
+            if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("pcie") {
+                trimmed.to_string()
+            } else {
+                format!("PCIe {trimmed}")
+            }
+        };
         let values: [(&str, &str); 22] = [
             ("GPU", &self.gpu),
             ("Board Manufacturer", &self.board_manufacturer),
@@ -79,7 +83,7 @@ impl GpuGraphicsInfo {
             ("Memory Vendor", &self.memory_vendor),
             ("Bus Width", &self.bus_width),
             ("Bandwidth", &self.bandwidth),
-            ("Bus Interface", &self.bus_interface),
+            ("Bus Interface", &bus_interface),
             ("Resizable BAR", &self.resizable_bar),
             ("VBIOS", &self.bios_version),
             ("PCI Bus Address", &self.bus_address),
@@ -109,6 +113,18 @@ pub fn format_gb(gb: f64) -> String {
     format!("{} GB", trim_decimals(gb, 2))
 }
 
+/// Physical VRAM capacity in GB. Drivers hold back a small fraction of a gigabyte (e.g. 12282 MB
+/// on a 12 GB card, 16304 MB on a 16 GB card, 20460 MB on a 20 GB card); round values within
+/// 0.15 GB of a whole gigabyte to the installed capacity, matching Roch Viewer and GPU-Z.
+pub fn format_vram_gb(vram_megabytes: i64) -> String {
+    if vram_megabytes <= 0 {
+        return String::new();
+    }
+    let gb = vram_megabytes as f64 / 1024.0;
+    let rounded = gb.round();
+    if rounded >= 1.0 && (gb - rounded).abs() <= 0.15 { format!("{} GB", rounded as u64) } else { format_gb(gb) }
+}
+
 /// Format with at most `digits` decimals and no trailing zeros (.NET "0.##"), rounding the way
 /// .NET's custom formats do (see [`crate::util::dotnet_custom`]).
 pub fn trim_decimals(value: f64, digits: usize) -> String {
@@ -122,21 +138,24 @@ impl GpuIdentity {
     pub fn board_vendor(id: i32) -> String {
         let name = match id {
             0x1043 => "ASUSTeK Computer",
+            0x10B0 => "Gainward",
             0x1458 => "GIGABYTE Technology",
             0x1462 => "MSI",
             0x148C => "PowerColor",
-            0x1682 => "XFX",
+            0x1569 => "Palit Microsystems",
+            0x1682 | 0x1EAE => "XFX",
+            0x174B | 0x1DA2 => "Sapphire Technology",
             0x1849 => "ASRock",
             0x8086 => "Intel",
             0x196E => "PNY",
             0x19DA => "Zotac",
+            0x19F1 => "Inno3D",
             0x1B4C => "KFA2",
-            0x1DA2 => "Sapphire Technology",
             0x3842 => "EVGA",
             0x7377 => "Colorful",
             0x10DE => "NVIDIA",
             0x1002 => "AMD",
-            _ => return if id > 0 { format!("0x{id:04X}") } else { String::new() },
+            _ => return if id > 0 && id < 0xFFFF { format!("0x{id:04X}") } else { String::new() },
         };
         name.to_string()
     }
@@ -289,6 +308,7 @@ pub mod windows_display_identity {
             let Ok(child) = root.open_subkey(&child_name) else { continue };
             let provider: String = child.get_value("ProviderName").unwrap_or_default();
             let installed_version: String = child.get_value("DriverVersion").unwrap_or_default();
+            let radeon_version: String = child.get_value("RadeonSoftwareVersion").unwrap_or_default();
             let vendor_match = if vendor.eq_ignore_ascii_case("NVIDIA") {
                 contains(&provider, "NVIDIA")
             } else if vendor.eq_ignore_ascii_case("Intel") {
@@ -297,7 +317,8 @@ pub mod windows_display_identity {
                 vendor.eq_ignore_ascii_case("AMD")
                     && (contains(&provider, "AMD") || contains(&provider, "Advanced Micro Devices"))
             };
-            let version_match = version_matches(vendor, &installed_version, version);
+            let version_match = version_matches(vendor, &installed_version, version)
+                || (vendor.eq_ignore_ascii_case("AMD") && version_matches(vendor, &radeon_version, version));
             if !vendor_match {
                 continue;
             }
@@ -331,8 +352,14 @@ mod tests {
     #[test]
     fn identity_decoders() {
         assert_eq!(GpuIdentity::board_vendor(0x1849), "ASRock");
+        assert_eq!(GpuIdentity::board_vendor(0x1569), "Palit Microsystems");
+        assert_eq!(GpuIdentity::board_vendor(0x1EAE), "XFX");
         assert_eq!(GpuIdentity::board_vendor(0x1234), "0x1234");
         assert_eq!(GpuIdentity::board_vendor(0), "");
+        assert_eq!(GpuIdentity::board_vendor(0xFFFF), "");
+        assert_eq!(format_vram_gb(12282), "12 GB");
+        assert_eq!(format_vram_gb(16304), "16 GB");
+        assert_eq!(format_vram_gb(1536), "1.5 GB");
         assert_eq!(GpuIdentity::driver_date_text(Some("20260115")), "2026-01-15");
         assert_eq!(GpuIdentity::driver_date_text(Some("8-5-2025")), "2025-08-05");
         assert_eq!(GpuIdentity::driver_date_text(Some("nonsense")), "");

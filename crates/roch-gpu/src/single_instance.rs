@@ -129,13 +129,14 @@ mod imp {
             return;
         }
         let raw = h as isize;
-        let _ = std::thread::Builder::new().name("RochGPU show listener".into()).spawn(move || {
-            let h = raw as HANDLE;
-            // SAFETY: the handle stays open for the process's life.
-            while unsafe { WaitForSingleObject(h, INFINITE) } == WAIT_OBJECT_0 {
-                show();
-            }
-        });
+        let _ =
+            std::thread::Builder::new().name("RochGPU show listener".into()).stack_size(64 * 1024).spawn(move || {
+                let h = raw as HANDLE;
+                // SAFETY: the handle stays open for the process's life.
+                while unsafe { WaitForSingleObject(h, INFINITE) } == WAIT_OBJECT_0 {
+                    show();
+                }
+            });
     }
 }
 

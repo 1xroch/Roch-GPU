@@ -4,7 +4,8 @@
 //! (opening windows, the tray, the theme), while edits go straight to the view model.
 
 use eframe::egui::{
-    self, Align, Align2, Color32, Layout, Rect, RichText, Sense, TextureHandle, Ui, UiBuilder, pos2, vec2,
+    self, Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder,
+    pos2, vec2,
 };
 
 use crate::gui::theme::{self, BODY, pal};
@@ -71,7 +72,7 @@ pub fn show(ui: &mut Ui, vm: &mut MainViewModel, icon: Option<&TextureHandle>, a
                     continue;
                 }
                 match panel.key.as_str() {
-                    "tuning" => sliders(child, vm, actions),
+                    "tuning" => sliders(child, vm, &prefs, actions),
                     "profiles" => profile_bar(child, vm, actions),
                     _ => {}
                 }
@@ -116,7 +117,7 @@ fn title_bar(ui: &mut Ui, rect: Rect, icon: Option<&TextureHandle>, actions: &mu
     if widgets::title_button(&mut buttons, "\u{2212}", 44.0, false, 18.0).on_hover_text("Minimise").clicked() {
         actions.push(MainAction::Minimize);
     }
-    if widgets::title_button(&mut buttons, "\u{2699}", 36.0, false, 18.0).on_hover_text("Settings (Ctrl+,)").clicked() {
+    if widgets::title_gear_button(&mut buttons, 36.0).on_hover_text("Settings (Ctrl+,)").clicked() {
         actions.push(MainAction::OpenSettings);
     }
 }
@@ -254,12 +255,91 @@ fn slider_row_with_tip(
     ui.add_space(margin_y);
 }
 
-fn sliders(ui: &mut Ui, vm: &mut MainViewModel, actions: &mut Vec<MainAction>) {
+fn format_gpu_temp(t: Option<&roch_core::GpuTelemetry>) -> String {
+    match t.map(|s| s.temperature_c).filter(|v| v.is_finite()) {
+        Some(v) => format!("{} °C", roch_core::util::dotnet_custom(v, 0, 1)),
+        None => "--".into(),
+    }
+}
+
+fn format_gpu_power(t: Option<&roch_core::GpuTelemetry>) -> String {
+    match t.map(|s| s.power_watts).filter(|v| v.is_finite() && *v >= 0.0) {
+        Some(v) => format!("{v:.1} W"),
+        None => "--".into(),
+    }
+}
+
+fn format_gpu_voltage(t: Option<&roch_core::GpuTelemetry>) -> String {
+    let mv = t.and_then(|s| {
+        if s.voltage_mv.is_finite() && s.voltage_mv > 0.0 {
+            Some(s.voltage_mv)
+        } else if s.nvvdd_mv.is_finite() && s.nvvdd_mv > 0.0 {
+            Some(s.nvvdd_mv)
+        } else {
+            None
+        }
+    });
+    match mv {
+        Some(v) => format!("{v:.0} mV"),
+        None => "--".into(),
+    }
+}
+
+fn gpu_telemetry_bar(ui: &mut Ui, vm: &MainViewModel, prefs: &crate::gui::preferences::Prefs) -> bool {
+    let t = vm.telemetry();
+    let mut items: Vec<(&'static str, String)> = Vec::with_capacity(3);
+    if prefs.show_main_gpu_temp {
+        items.push(("GPU Temp: ", format_gpu_temp(t)));
+    }
+    if prefs.show_main_gpu_power {
+        items.push(("GPU Power: ", format_gpu_power(t)));
+    }
+    if prefs.show_main_gpu_voltage {
+        items.push(("GPU Voltage: ", format_gpu_voltage(t)));
+    }
+    if items.is_empty() {
+        return false;
+    }
+
+    let p = pal(ui.ctx());
+    let width = ui.available_width();
+    let height = theme::pitch(26.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect(rect, theme::radius(4), p.panel, Stroke::new(1.0, p.border), StrokeKind::Inside);
+
+    let count = items.len();
+    let font = theme::regular(BODY);
+    for (i, (label, value)) in items.iter().enumerate() {
+        let left = if i == 0 { 0.0 } else { (width * i as f32 / count as f32).floor() };
+        let right = if i + 1 == count { width } else { (width * (i + 1) as f32 / count as f32).floor() };
+        if i > 0 {
+            painter.line_segment(
+                [pos2(rect.left() + left, rect.top() + 4.0), pos2(rect.left() + left, rect.bottom() - 4.0)],
+                Stroke::new(1.0, p.border),
+            );
+        }
+        let mut job = egui::text::LayoutJob {
+            wrap: egui::text::TextWrapping::truncate_at_width((right - left - 16.0).max(40.0)),
+            ..Default::default()
+        };
+        job.append(label, 0.0, egui::text::TextFormat::simple(font.clone(), p.text));
+        job.append(value, 0.0, egui::text::TextFormat::simple(font.clone(), p.accent));
+        let galley = painter.layout_job(job);
+        painter.galley(pos2(rect.left() + left + 8.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    }
+    true
+}
+
+fn sliders(ui: &mut Ui, vm: &mut MainViewModel, prefs: &crate::gui::preferences::Prefs, actions: &mut Vec<MainAction>) {
     let busy = vm.busy();
     ui.add_space(4.0);
     egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        if gpu_telemetry_bar(ui, vm, prefs) {
+            ui.add_space(6.0);
+        }
         // The three hardware editors share one row; a missing one keeps its column.
         let col = (ui.available_width() - 12.0) / 3.0;
         ui.horizontal(|ui| {
@@ -662,4 +742,37 @@ fn footer(
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roch_core::GpuTelemetry;
+
+    #[test]
+    fn gpu_telemetry_bar_formats_live_and_missing_values() {
+        assert_eq!(format_gpu_temp(None), "--");
+        assert_eq!(format_gpu_power(None), "--");
+        assert_eq!(format_gpu_voltage(None), "--");
+
+        let mut sample = GpuTelemetry {
+            temperature_c: 42.0,
+            power_watts: 184.56,
+            voltage_mv: 925.0,
+            nvvdd_mv: 920.0,
+            ..Default::default()
+        };
+        assert_eq!(format_gpu_temp(Some(&sample)), "42 °C");
+        assert_eq!(format_gpu_power(Some(&sample)), "184.6 W");
+        assert_eq!(format_gpu_voltage(Some(&sample)), "925 mV");
+
+        // Falls back to measured NVVDD when VID voltage is unavailable.
+        sample.voltage_mv = f64::NAN;
+        assert_eq!(format_gpu_voltage(Some(&sample)), "920 mV");
+
+        sample.temperature_c = 42.5;
+        assert_eq!(format_gpu_temp(Some(&sample)), "42.5 °C");
+        sample.power_watts = -1.0;
+        assert_eq!(format_gpu_power(Some(&sample)), "--");
+    }
 }

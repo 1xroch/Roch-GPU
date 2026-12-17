@@ -32,6 +32,15 @@ pub trait GpuBackend: Send {
         self.read_telemetry(gpu)
     }
 
+    /// Lightweight foreground read for when only the main window's live summary strip is on screen
+    /// (Monitor, Fan, and Curve windows all closed). Populates `temperature_c`, `power_watts`,
+    /// `voltage_mv` (or `nvvdd_mv`), and `limit_reason` while skipping heavy private power-rail,
+    /// thermal-slot, memory-chip, utilization, VRAM, fan, and supplemental queries to minimize GPU
+    /// driver lock time during gaming. The default falls back to the full read.
+    fn read_compact_telemetry(&mut self, gpu: usize) -> Result<GpuTelemetry> {
+        self.read_telemetry(gpu)
+    }
+
     fn read_tuning_state(&mut self, gpu: usize) -> Result<GpuTuningState>;
 
     fn set_core_offset(&mut self, gpu: usize, offset_mhz: i32) -> Result<()>;

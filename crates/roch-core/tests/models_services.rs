@@ -272,7 +272,7 @@ fn graphics_info_from_device() {
     assert_eq!(rows.last().unwrap().name, "Driver Date");
     assert!(rows.iter().enumerate().all(|(i, r)| r.is_banded == (i % 2 == 1)), "rows alternate shading");
     assert_eq!(rows.iter().find(|r| r.name == "Memory Type").unwrap().value, "—");
-    assert_eq!(info.memory_size, "15.92 GB");
+    assert_eq!(info.memory_size, "16 GB");
     assert_eq!(GpuIdentity::board_vendor(0x1458), "GIGABYTE Technology");
     assert_eq!(GpuIdentity::driver_date_text(Some("7-22-2026")), "2026-07-22");
 }

@@ -119,6 +119,30 @@ pub fn title_button(ui: &mut Ui, glyph: &str, width: f32, close: bool, font_size
     resp
 }
 
+/// Settings gear caption button painted with vectors so the app never has to load Segoe UI Symbol.
+pub fn title_gear_button(ui: &mut Ui, width: f32) -> Response {
+    let p = pal(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let fill = if resp.hovered() { p.title_hover } else { Color32::TRANSPARENT };
+    let fg = p.text;
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, fill);
+    let c = rect.center();
+    let r_inner = 2.6;
+    let r_ring = 5.2;
+    let r_tooth = 7.4;
+    for i in 0..8 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = a.sin_cos();
+        let a0 = pos2(c.x + cos * (r_ring - 0.3), c.y + sin * (r_ring - 0.3));
+        let a1 = pos2(c.x + cos * r_tooth, c.y + sin * r_tooth);
+        painter.line_segment([a0, a1], Stroke::new(2.0, fg));
+    }
+    painter.circle_stroke(c, r_ring, Stroke::new(1.8, fg));
+    painter.circle_stroke(c, r_inner, Stroke::new(1.2, fg));
+    resp
+}
+
 /// Text in the muted style, optionally coloured.
 pub fn label(ui: &mut Ui, text: impl Into<String>, color: Color32, bold: bool) -> Response {
     let font = if bold { theme::bold(BODY) } else { theme::regular(BODY) };
@@ -179,7 +203,20 @@ pub fn nudge_button(ui: &mut Ui, glyph: &str, enabled: bool) -> bool {
         (p.panel_alt, if enabled { p.text } else { p.muted }, p.border)
     };
     ui.painter().rect(rect, theme::radius(3), fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, theme::regular(9.0), fg);
+    let c = rect.center();
+    match glyph {
+        "\u{25C0}" => {
+            let pts = vec![pos2(c.x - 3.0, c.y), pos2(c.x + 2.5, c.y - 3.5), pos2(c.x + 2.5, c.y + 3.5)];
+            ui.painter().add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
+        }
+        "\u{25B6}" => {
+            let pts = vec![pos2(c.x + 3.0, c.y), pos2(c.x - 2.5, c.y - 3.5), pos2(c.x - 2.5, c.y + 3.5)];
+            ui.painter().add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
+        }
+        _ => {
+            ui.painter().text(c, Align2::CENTER_CENTER, glyph, theme::regular(9.0), fg);
+        }
+    }
     fire
 }
 

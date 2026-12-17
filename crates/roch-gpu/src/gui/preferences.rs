@@ -328,6 +328,9 @@ pub struct Prefs {
     pub show_footer_links: bool,
     pub show_gpu_details: bool,
     pub show_applied_summary: bool,
+    pub show_main_gpu_temp: bool,
+    pub show_main_gpu_power: bool,
+    pub show_main_gpu_voltage: bool,
     pub panels: Vec<Panel>,
     pub cards: Vec<Card>,
     pub card_columns: usize,
@@ -373,6 +376,9 @@ impl Default for Prefs {
             show_footer_links: true,
             show_gpu_details: true,
             show_applied_summary: true,
+            show_main_gpu_temp: true,
+            show_main_gpu_power: true,
+            show_main_gpu_voltage: true,
             panels: PANELS.iter().map(|(key, _)| Panel { key: (*key).into(), visible: true }).collect(),
             cards: [("temp", "GPU TEMPERATURE"), ("core", "CORE CLOCK"), ("watts", "BOARD POWER")]
                 .into_iter()
@@ -430,6 +436,9 @@ impl Prefs {
         p.show_footer_links = flag(map, "show_footer_links", true);
         p.show_gpu_details = flag(map, "show_gpu_details", true);
         p.show_applied_summary = flag(map, "show_applied_summary", true);
+        p.show_main_gpu_temp = flag(map, "show_main_gpu_temp", true);
+        p.show_main_gpu_power = flag(map, "show_main_gpu_power", true);
+        p.show_main_gpu_voltage = flag(map, "show_main_gpu_voltage", true);
         p.show_each_memory_chip = flag(map, "show_each_memory_chip", false);
         p.card_columns = map.get("card_columns").and_then(Value::as_u64).unwrap_or(3).clamp(1, 6) as usize;
         if let Some(saved) = map.get("positions").and_then(Value::as_object) {
@@ -491,6 +500,8 @@ impl Prefs {
             "positions": self.positions, "always_on_top": self.always_on_top, "opacity": self.opacity,
             "refresh_ms": self.refresh_ms, "show_footer_links": self.show_footer_links,
             "show_gpu_details": self.show_gpu_details, "show_applied_summary": self.show_applied_summary,
+            "show_main_gpu_temp": self.show_main_gpu_temp, "show_main_gpu_power": self.show_main_gpu_power,
+            "show_main_gpu_voltage": self.show_main_gpu_voltage,
             "panels": self.panels.iter().map(|p| json!({"key":p.key,"visible":p.visible})).collect::<Vec<_>>(),
             "cards": self.cards.iter().map(|c| json!({"sensor":c.sensor,"label":c.label})).collect::<Vec<_>>(),
             "card_columns": self.card_columns, "hidden_sensors": self.hidden_sensors,
@@ -560,6 +571,9 @@ mod tests {
         p.positions.insert("Roch GPU".into(), (-1800, 125));
         p.hidden_sensors = vec!["fanrpm0".into()];
         p.show_each_memory_chip = true;
+        p.show_main_gpu_temp = false;
+        p.show_main_gpu_power = false;
+        p.show_main_gpu_voltage = true;
         assert_eq!(Prefs::from_json(&p.to_json(), false, 1000), p);
     }
     #[test]

@@ -1,13 +1,13 @@
 //! Fixed-capacity ring buffer of telemetry samples for the graphs.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::models::GpuTelemetry;
 
 pub struct TelemetryHistory {
     capacity: usize,
-    buf: Mutex<VecDeque<GpuTelemetry>>,
+    buf: Mutex<VecDeque<Arc<GpuTelemetry>>>,
 }
 
 impl TelemetryHistory {
@@ -21,6 +21,10 @@ impl TelemetryHistory {
     }
 
     pub fn add(&self, t: GpuTelemetry) {
+        self.add_arc(Arc::new(t));
+    }
+
+    pub fn add_arc(&self, t: Arc<GpuTelemetry>) {
         let mut buf = self.buf.lock().unwrap_or_else(|e| e.into_inner());
         if buf.len() == self.capacity {
             buf.pop_front();
@@ -42,12 +46,12 @@ impl TelemetryHistory {
 
     /// Oldest → newest snapshot.
     pub fn snapshot(&self) -> Vec<GpuTelemetry> {
-        self.buf.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|t| (**t).clone()).collect()
     }
 
     /// Convenience: a single series projected out of the history.
     pub fn series(&self, selector: impl Fn(&GpuTelemetry) -> f64) -> Vec<f64> {
-        self.buf.lock().unwrap_or_else(|e| e.into_inner()).iter().map(selector).collect()
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|t| selector(t)).collect()
     }
 }
 

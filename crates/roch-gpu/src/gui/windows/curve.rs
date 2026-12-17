@@ -30,12 +30,11 @@ const HINT: &str = "Drag a point to change its clock. Ctrl+drag flattens everyth
 
 /// What arrives from the polling thread, a one-off read, or a finished write.
 enum CurveMsg {
-    /// After each foreground sample: the live operating point, the active cap and the ceiling.
+    /// After each foreground sample: the live operating point and the active cap.
     Live {
         volt_mv: f64,
         clock_mhz: f64,
         cap_mv: i32,
-        ceiling_mv: i32,
     },
     /// A curve read (C# `LoadCurve`); `note` replaces the status line it would otherwise set.
     Loaded {
@@ -137,14 +136,10 @@ impl CurveWindow {
         }
         self.flatten = "1000".into();
         self.say(HINT, false);
-        let tap = Tap::listen(&w.shared.service, ctx, |svc, t| {
-            let caps = svc.capabilities();
-            CurveMsg::Live {
-                volt_mv: t.voltage_mv,
-                clock_mhz: t.core_clock_mhz,
-                cap_mv: read_cap_mv(svc),
-                ceiling_mv: read_ceiling_mv(svc, &caps),
-            }
+        let tap = Tap::listen(&w.shared.service, ctx, |svc, t| CurveMsg::Live {
+            volt_mv: t.voltage_mv,
+            clock_mhz: t.core_clock_mhz,
+            cap_mv: read_cap_mv(svc),
         });
         tap.spawn(|svc| CurveMsg::Loaded { read: Box::new(read_curve(svc)), note: None });
         self.tap = Some(tap);
@@ -154,10 +149,9 @@ impl CurveWindow {
         let msgs = self.tap.as_ref().map(Tap::drain).unwrap_or_default();
         for m in msgs {
             match m {
-                CurveMsg::Live { volt_mv, clock_mhz, cap_mv, ceiling_mv } => {
+                CurveMsg::Live { volt_mv, clock_mhz, cap_mv } => {
                     self.editor.set_live(volt_mv, clock_mhz);
                     self.editor.set_voltage_cap(cap_mv);
-                    self.editor.set_voltage_ceiling(ceiling_mv);
                 }
                 CurveMsg::Loaded { read, note } => {
                     self.loaded(*read);
@@ -191,6 +185,9 @@ impl CurveWindow {
     pub fn show(&mut self, ctx: &Context, w: &mut WinCtx) -> bool {
         self.ensure_started(ctx, w);
         self.receive();
+        if w.vm.caps.voltage_style != VoltageControlStyle::Percent {
+            self.editor.set_voltage_ceiling(w.vm.reachable_ceiling_mv());
+        }
         let builder = self
             .chrome
             .builder("Voltage / Frequency curve", vec2(960.0, 620.0), w.icon, Placement::CenterOwner, w.main_rect)

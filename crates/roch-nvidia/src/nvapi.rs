@@ -555,10 +555,8 @@ pub fn pci_identifiers_checked(h: GpuHandle) -> NvResult<Option<PciIdentifiers>>
     Ok(Some(PciIdentifiers { device_id, sub_system_id, revision_id, external_device_id }))
 }
 
-/// `PhysicalGPU.Bios.VersionString`: all three VBIOS calls must succeed; upper-cased.
+/// `PhysicalGPU.Bios.VersionString`, upper-cased.
 pub fn bios_version_string(h: GpuHandle) -> NvResult<String> {
-    vbios_revision(h)?;
-    vbios_oem_revision(h)?;
     Ok(vbios_version_string(h)?.to_uppercase())
 }
 
@@ -1623,6 +1621,9 @@ pub fn memory_type_name(code: u32) -> String {
         8 => "GDDR5",
         9 => "LPDDR2",
         10 => "GDDR5X",
+        14 => "GDDR6",
+        15 => "GDDR6X",
+        16 => "GDDR7",
         _ => return code.to_string(),
     };
     n.to_string()

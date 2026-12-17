@@ -1,6 +1,6 @@
 <img src="assets/logo.svg" alt="Roch GPU" width="560">
 
-# Roch GPU
+# Roch GPU 1.1.7
 
 A native Rust tuning and monitoring tool for NVIDIA, AMD and Intel Arc GPUs on Windows, and AMD GPUs on Linux.
 
@@ -8,12 +8,18 @@ A native Rust tuning and monitoring tool for NVIDIA, AMD and Intel Arc GPUs on W
 
 On Windows, run `RochGPU.exe` and allow administrator access when prompted. On Linux, use the Arch package or the download in the [Linux guide](docs/linux.md#install): neither needs Rust.
 
-- GPU tuning, fan controls, live telemetry and saved profiles.
+- GPU tuning, fan controls, live telemetry (including a toggleable temp/power/voltage header strip in the main window) and saved profiles.
 - Hot spot and per-chip memory temperatures on RTX 50 cards, which NVIDIA's driver no longer reports.
 - Several GPUs in one PC, including two of the same model, each named by its maker.
 - Custom themes, colours, fonts and layouts through the Settings gear.
 - One executable. No .NET or HWiNFO required.
 - The same window and command line on Linux, on Wayland or X11.
+
+## What's new in 1.1.7
+
+- **Main window live telemetry:** live GPU temperature, power draw, and core voltage shown above the V/F Curve, XOC, and Fan buttons, with a toggle in Settings to hide or show the strip.
+- **Telemetry and GPU Info audit:** audited NVIDIA, AMD, and Intel Arc telemetry sensors and GPU Info fields for parity with Roch Monitor and Roch Viewer.
+- **Lower gaming overhead and faster launch:** faster click-to-visible startup (background driver probe and font loading, immediate first telemetry repaint, no redundant tuning reads), reduced idle CPU and memory footprint, and a smaller release executable.
 
 ## Supported GPUs
 
