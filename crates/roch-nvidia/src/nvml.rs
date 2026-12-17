@@ -204,10 +204,13 @@ impl State {
 
 /// Fetch the device and run the call. `Reached` says whether the call itself was made.
 fn attempt(gpu_index: i32, call: &mut dyn FnMut(&Api, Device) -> Result<i32, String>) -> Result<(i32, bool), String> {
+    if gpu_index < 0 {
+        return Err(format!("Invalid NVML GPU index {gpu_index}."));
+    }
     let a = api().map_err(|e| e.clone())?;
     let get = a.get_handle.ok_or_else(|| missing("nvmlDeviceGetHandleByIndex_v2"))?;
     let mut dev: Device = std::ptr::null_mut();
-    // SAFETY: index by value, out-pointer valid.
+    // SAFETY: index validated non-negative, out-pointer valid.
     let r = unsafe { get(gpu_index as u32, &mut dev) };
     if r == SUCCESS { Ok((call(a, dev)?, true)) } else { Ok((r, false)) }
 }
@@ -505,35 +508,78 @@ pub fn pcie_link(gpu_index: i32) -> PcieLink {
     }
 }
 
+/// Board power draw (watts, NaN if unavailable) and live PCIe generation/width in one lock and
+/// handle lookup for the telemetry poll loop (skipping max-link queries that telemetry ignores).
+pub fn telemetry_snapshot(gpu_index: i32) -> (f64, PcieLink) {
+    let mut watts = f64::NAN;
+    let mut pcie = PcieLink::default();
+    let _ = read(gpu_index, |a, dev| {
+        watts = f64::NAN;
+        pcie = PcieLink::default();
+        if let Some(f) = a.get_power_usage {
+            let mut mw = 0u32;
+            // SAFETY: valid out-pointer.
+            let r = unsafe { f(dev, &mut mw) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r == SUCCESS {
+                watts = mw as f64 / 1000.0;
+            }
+        }
+        if let Some(f) = a.get_curr_pcie_gen {
+            let mut v = 0u32;
+            // SAFETY: valid out-pointer.
+            let r = unsafe { f(dev, &mut v) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r == SUCCESS {
+                pcie.current_generation = v as i32;
+            }
+        }
+        if let Some(f) = a.get_curr_pcie_width {
+            let mut v = 0u32;
+            // SAFETY: valid out-pointer.
+            let r = unsafe { f(dev, &mut v) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r == SUCCESS {
+                pcie.current_width = v as i32;
+            }
+        }
+        Ok(SUCCESS)
+    });
+    (watts, pcie)
+}
+
 /// Lowest graphics clock the driver will discuss, in MHz; 0 when it will not say.
 ///
 /// Asked per p-state and reduced to the smallest answer, because no single call reports it: a
 /// 5070 Ti says 495 MHz for P0 and 180 for P8, and refuses several p-states outright. 180 is the
 /// real floor, and the driver accepts it as one.
 pub fn min_graphics_clock_mhz(gpu_index: i32) -> i32 {
-    let mut st = state();
-    if !st.is_available() {
-        return 0;
-    }
-    let Ok(a) = api() else { return 0 };
-    let (Some(get), Some(minmax)) = (a.get_handle, a.get_min_max_of_pstate) else { return 0 };
-    let mut dev: Device = std::ptr::null_mut();
-    // SAFETY: valid out-pointer.
-    if unsafe { get(gpu_index as u32, &mut dev) } != SUCCESS {
-        return 0;
-    }
     let mut best = 0i32;
-    for pstate in 0..=15 {
-        let (mut lo, mut hi) = (0u32, 0u32);
-        // SAFETY: device handle and two valid out-pointers.
-        if unsafe { minmax(dev, CLOCK_GRAPHICS, pstate, &mut lo, &mut hi) } != SUCCESS {
-            continue;
+    let _ = read(gpu_index, |a, dev| {
+        let minmax = a.get_min_max_of_pstate.ok_or_else(|| missing("nvmlDeviceGetMinMaxClockOfPState"))?;
+        best = 0;
+        for pstate in 0..=15 {
+            let (mut lo, mut hi) = (0u32, 0u32);
+            // SAFETY: device handle and two valid out-pointers.
+            let r = unsafe { minmax(dev, CLOCK_GRAPHICS, pstate, &mut lo, &mut hi) };
+            if session_may_be_stale(r) {
+                return Ok(r);
+            }
+            if r != SUCCESS {
+                continue;
+            }
+            if lo > 0 && (best == 0 || (lo as i32) < best) {
+                best = lo as i32;
+            }
         }
-        if lo > 0 && (best == 0 || (lo as i32) < best) {
-            best = lo as i32;
-        }
-    }
-    drop(st);
+        Ok(SUCCESS)
+    });
     best
 }
 

@@ -36,8 +36,9 @@ pub const FOOTER_LINKS: [(&str, &str); 3] = [
 ];
 
 /// The title strip includes the crate version so it cannot go stale.
-pub fn title_text() -> String {
-    format!("Roch GPU {}", roch_core::VERSION.split(['+', '-']).next().unwrap_or(""))
+pub fn title_text() -> &'static str {
+    static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TITLE.get_or_init(|| format!("Roch GPU {}", roch_core::VERSION.split(['+', '-']).next().unwrap_or("")))
 }
 
 // ------------------------------------------------------------------ fields
@@ -213,13 +214,13 @@ pub struct Outcome(OutcomeKind);
 
 /// What the card reads after a write: the live tuning state (for the driver-owned rail ceilings
 /// and the summary line) and the held voltage cap.
-struct Readback {
+pub struct Readback {
     state: Result<GpuTuningState>,
     lock_mv: i32,
 }
 
 impl Readback {
-    fn gather(shared: &Shared) -> Self {
+    pub fn gather(shared: &Shared) -> Self {
         let state = shared.service.read_tuning_state();
         let lock_mv = shared.service.read_voltage_lock_mv();
         Self { state, lock_mv }
@@ -259,6 +260,7 @@ enum OutcomeKind {
         registered: bool,
         recovery_idle: bool,
         applied: Option<TuningProfile>,
+        readback: Option<Readback>,
     },
 }
 
@@ -340,6 +342,10 @@ pub struct MainViewModel {
 impl MainViewModel {
     /// Build the editor from the card, the settings and the saved profiles (C# constructor).
     pub fn new(shared: Shared) -> Self {
+        Self::build(shared, None)
+    }
+
+    fn build(shared: Shared, known_startup: Option<bool>) -> Self {
         let svc = shared.service.clone();
         let caps = svc.capabilities();
         let device = svc.device();
@@ -482,7 +488,7 @@ impl MainViewModel {
         vm.refresh_slots();
 
         // The registered task is the truth, not the saved flag.
-        vm.apply_on_startup = shared.startup.exists();
+        vm.apply_on_startup = known_startup.unwrap_or_else(|| shared.startup.exists());
         vm.startup_profile = startup_name.clone();
         vm.accepted_startup_profile = startup_name.clone();
         if let Some(notice) = &shared.recovery_notice {
@@ -543,7 +549,8 @@ impl MainViewModel {
         }
         shared.settings().gpu_index = index;
         shared.save_settings();
-        *self = Self::new(shared);
+        let apply_on_startup = self.apply_on_startup;
+        *self = Self::build(shared, Some(apply_on_startup));
         Ok(())
     }
 
@@ -1283,6 +1290,23 @@ impl MainViewModel {
         self.refresh_applied_summary();
     }
 
+    /// Variant of [`Self::sync_fans_from_service`] using a [`Readback`] gathered on the worker
+    /// thread so the UI thread makes no synchronous driver call.
+    pub fn sync_fans_with_readback(
+        &mut self,
+        mode: FanMode,
+        percent: i32,
+        per_fan: &[i32],
+        readback: Option<Readback>,
+    ) {
+        self.set_fixed_fan_settings(percent, per_fan);
+        self.set_fan_mode_index(mode.as_number());
+        self.pending_fan_changes = false;
+        if let Some(rb) = readback {
+            self.applied_summary = self.build_applied_summary(&rb);
+        }
+    }
+
     /// Another window wrote `f` to the card (the curve window's flatten, say); show the value
     /// without counting it as an unapplied edit. Edits already pending stay pending.
     pub fn sync_from_card(&mut self, f: Field, value: i32) {
@@ -1291,6 +1315,17 @@ impl MainViewModel {
         self.pending_changes = pending;
         self.pending_fan_changes = pending_fans;
         self.refresh_applied_summary();
+    }
+
+    /// Variant of [`Self::sync_from_card`] using a worker-gathered [`Readback`].
+    pub fn sync_from_card_with_readback(&mut self, f: Field, value: i32, readback: Option<Readback>) {
+        let (pending, pending_fans) = (self.pending_changes, self.pending_fan_changes);
+        self.set(f, value);
+        self.pending_changes = pending;
+        self.pending_fan_changes = pending_fans;
+        if let Some(rb) = readback {
+            self.applied_summary = self.build_applied_summary(&rb);
+        }
     }
 
     /// The slot lit up in the profile bar, if any.
@@ -1713,7 +1748,11 @@ impl MainViewModel {
         }
     }
     pub fn limit_is_active(&self) -> bool {
-        self.soft_thermal_active_text().is_some()
+        let soft_active = self.has_soft_temp_limit() && {
+            let s = self.shared.service.soft_thermal_status();
+            s.enabled && s.active && s.ceiling_mhz > 0
+        };
+        soft_active
             || self.telemetry.as_ref().is_some_and(|t| {
                 !t.limit_reason.is_empty() && t.limit_reason != "None" && t.limit_reason != "Unavailable"
             })
@@ -1907,8 +1946,8 @@ impl MainViewModel {
         let name = slot.name();
         let _ = self.shared.store.delete(&name);
         if self.startup_profile.as_deref() == Some(name.as_str()) {
-            self.set_startup_profile(None);
             self.set_apply_on_startup(false);
+            self.set_startup_profile(None);
         }
         if self.selected_profile.as_deref() == Some(name.as_str()) {
             self.set_selected_profile(None);
@@ -1952,8 +1991,10 @@ impl MainViewModel {
             format!("core {} MHz", self.core_text(p.core_offset_mhz)),
             format!("mem {} {}", p.memory_offset_mhz, self.caps.memory_clock_unit),
             format!("power {}%", p.power_limit_percent),
-            format!("temp {} {}", p.temp_limit_c, self.caps.temp_limit_unit()),
         ];
+        if self.has_temp_limit() || p.temp_limit_c > 0 {
+            bits.push(format!("temp {} {}", p.temp_limit_c, self.caps.temp_limit_unit()));
+        }
         if self.has_soft_temp_limit() && p.soft_thermal_limit_c > 0 && p.soft_thermal_limit_c < self.soft_temp_off_c() {
             bits.push(format!("soft temp {} °C", p.soft_thermal_limit_c));
         }
@@ -2049,8 +2090,8 @@ impl MainViewModel {
         let Some(sel) = self.selected_profile.clone() else { return };
         let _ = self.shared.store.delete(&sel);
         if self.startup_profile.as_deref() == Some(sel.as_str()) {
-            self.set_startup_profile(None);
             self.set_apply_on_startup(false);
+            self.set_startup_profile(None);
         }
         self.refresh_profiles();
     }
@@ -2105,6 +2146,7 @@ impl MainViewModel {
             StartupPlan::Unregister
         };
         self.queue(Job::new("Updating the startup task…", move |sh: &Shared| {
+            let touched_card = matches!(plan, StartupPlan::Register { .. });
             let result = match plan {
                 StartupPlan::NoProfile => None,
                 StartupPlan::Register { name, candidate } => Some((|| {
@@ -2126,11 +2168,13 @@ impl MainViewModel {
                     Some(sh.startup.unregister().map(|_| "Startup task removed".to_string()).map_err(|e| e.message))
                 }
             };
+            let readback = touched_card.then(|| Readback::gather(sh));
             Outcome(OutcomeKind::Startup {
                 result,
                 registered: sh.startup.exists(),
                 recovery_idle: sh.recovery_idle(),
                 applied: sh.service.applied_profile(),
+                readback,
             })
         }));
     }
@@ -2367,6 +2411,8 @@ impl MainViewModel {
     }
 
     fn show_disarmed_values(&mut self, lever: XocLever, live: &Result<GpuTuningState>) {
+        // Displaying the driver's own values after a successful Disable is not an unapplied edit.
+        let (pending, pending_fans) = (self.pending_changes, self.pending_fan_changes);
         let c = self.caps.clone();
         if lever == XocLever::NVVDD {
             self.refresh_driver_owned_rail_ceilings(live);
@@ -2399,6 +2445,7 @@ impl MainViewModel {
                 self.set(Field::MsvddOcpAmps, msvdd);
             }
         }
+        (self.pending_changes, self.pending_fan_changes) = (pending, pending_fans);
     }
 
     // ------------------------------------------------------------------ job plumbing
@@ -2468,10 +2515,23 @@ impl MainViewModel {
                     self.refresh_driver_owned_rail_ceilings(&readback.state);
                     // Only a name that can be loaded again ("Session" is never written).
                     if name_saved {
-                        self.shared.settings().last_profile_by_gpu.insert(self.device.name.clone(), profile_name);
+                        let changed = self
+                            .shared
+                            .settings()
+                            .last_profile_by_gpu
+                            .insert(self.device.name.clone(), profile_name.clone())
+                            .as_deref()
+                            != Some(profile_name.as_str());
+                        if changed {
+                            self.shared.save_settings();
+                        }
                     }
                     if let Some(n) = slot {
-                        self.set_status(format!("Slot {n} applied at {}", now_hms()));
+                        if errors.is_empty() {
+                            self.set_status(format!("Slot {n} applied at {}", now_hms()));
+                        } else {
+                            self.set_status(format!("Slot {n} applied — {}", errors.join("  |  ")));
+                        }
                     }
                 } else {
                     self.set_status_error(errors.join("  |  "));
@@ -2515,7 +2575,7 @@ impl MainViewModel {
                 }
                 self.applied_summary = self.build_applied_summary(&readback);
             }
-            OutcomeKind::Startup { result, registered, recovery_idle, applied } => {
+            OutcomeKind::Startup { result, registered, recovery_idle, applied, readback } => {
                 match result {
                     None => self.set_status_error("Pick a startup profile first"),
                     Some(Ok(status)) => {
@@ -2530,8 +2590,12 @@ impl MainViewModel {
                         self.shared.settings().startup_profile = self.startup_profile.clone();
                         if recovery_idle && let Some(a) = applied {
                             self.load_into_editor(&a);
+                            self.mark_clean();
                         }
                     }
+                }
+                if let Some(rb) = readback {
+                    self.applied_summary = self.build_applied_summary(&rb);
                 }
                 // Settle the tick on what is actually registered, not on what was asked for.
                 self.apply_on_startup = registered;

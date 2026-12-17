@@ -144,12 +144,15 @@ pub fn pal(ctx: &Context) -> Palette {
     ctx.data(|d| d.get_temp::<Palette>(palette_id())).unwrap_or(Palette::LIGHT)
 }
 
+fn bold_family() -> FontFamily {
+    static FAMILY: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| FontFamily::Name("bold".into())).clone()
+}
+
 /// The bold body font.
 pub fn bold(size: f32) -> FontId {
-    FontId::new(
-        (size + look().text_delta).max(8.0),
-        if look().bold { FontFamily::Name("bold".into()) } else { FontFamily::Proportional },
-    )
+    let l = look();
+    FontId::new((size + l.text_delta).max(8.0), if l.bold { bold_family() } else { FontFamily::Proportional })
 }
 
 /// The regular body font.
@@ -213,6 +216,15 @@ struct BaseFonts {
 }
 
 pub fn install_fonts(ctx: &Context, family: &str) {
+    static CACHE: std::sync::Mutex<Option<(String, FontDefinitions)>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((cached_family, defs)) = guard.as_ref()
+        && cached_family.eq_ignore_ascii_case(family)
+    {
+        ctx.set_fonts(defs.clone());
+        return;
+    }
+
     let mut fonts = FontDefinitions::empty();
     let BaseFonts { regular, bold, symbols, stand_ins } = base_fonts(&mut fonts);
 
@@ -237,7 +249,10 @@ pub fn install_fonts(ctx: &Context, family: &str) {
     let bold_chain = chain(selected_bold.or(selected_regular).or(bold).or(regular));
     fonts.families.insert(FontFamily::Proportional, regular_chain.clone());
     fonts.families.insert(FontFamily::Monospace, regular_chain);
-    fonts.families.insert(FontFamily::Name("bold".into()), bold_chain);
+    fonts.families.insert(bold_family(), bold_chain);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((family.to_string(), fonts.clone()));
+    }
     ctx.set_fonts(fonts);
 }
 

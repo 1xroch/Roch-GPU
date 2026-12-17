@@ -28,7 +28,12 @@ pub struct Flags {
 impl Flags {
     pub fn parse(args: &[String]) -> Flags {
         let has = |f: &str| args.iter().any(|a| a == f);
-        let apply_profile = args.iter().position(|a| a == "--apply-profile").and_then(|i| args.get(i + 1)).cloned();
+        let apply_profile = args
+            .iter()
+            .position(|a| a == "--apply-profile")
+            .and_then(|i| args.get(i + 1))
+            .filter(|a| !a.starts_with("--"))
+            .cloned();
         let mock_variant = args
             .iter()
             .position(|a| a == "--mock")
@@ -206,6 +211,7 @@ fn recover_and_apply(
             shared.set_recovery(Some(recovery));
         }
         Err(e) => {
+            shared.set_recovery(None);
             let text = format!("Profile recovery unavailable{label}: {}", e.message);
             log(&text);
             notice = Some(text);
@@ -368,5 +374,8 @@ mod tests {
         assert!(f.mock && f.minimized);
         assert_eq!(f.mock_variant.as_deref(), Some("rtx50"));
         assert_eq!(f.apply_profile, None);
+        let f = Flags::parse(&v(&["--apply-profile", "--minimized"]));
+        assert!(f.minimized);
+        assert_eq!(f.apply_profile, None, "a flag after --apply-profile is not a profile name");
     }
 }

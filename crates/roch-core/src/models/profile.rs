@@ -336,6 +336,9 @@ impl TuningProfile {
     pub fn clamp_to(&mut self, caps: &GpuCapabilities) {
         self.core_offset_mhz = clamp_i32(self.core_offset_mhz, caps.core_offset_min_mhz, caps.core_offset_max_mhz);
         // 0 means "the driver's default". A floor above the ceiling is one the driver would refuse.
+        if self.core_min_clock_mhz < 0 {
+            self.core_min_clock_mhz = 0;
+        }
         if self.core_min_clock_mhz > 0 && caps.can_set_core_min_clock {
             let (lo, mut hi) = (caps.core_min_clock_min_mhz, caps.core_min_clock_max_mhz);
             if caps.core_clock_is_absolute {
@@ -352,7 +355,20 @@ impl TuningProfile {
             clamp_i32(self.voltage_boost_percent, caps.voltage_boost_min_percent, caps.voltage_boost_max_percent);
         self.voltage_offset_mv =
             clamp_i32(self.voltage_offset_mv, caps.voltage_offset_min_mv, caps.voltage_offset_max_mv);
-        // 0 means "leave the rail alone"; only a real request gets clamped into the offered range.
+        // 0 means "leave the rail/OCP/lock alone"; negative values are invalid sentinels.
+        self.voltage_rail_max_mv = self.voltage_rail_max_mv.max(0);
+        self.msvdd_rail_max_mv = self.msvdd_rail_max_mv.max(0);
+        self.voltage_rail_floor_mv = self.voltage_rail_floor_mv.max(0);
+        self.msvdd_rail_floor_mv = self.msvdd_rail_floor_mv.max(0);
+        self.nvvdd_ocp_milliamps = self.nvvdd_ocp_milliamps.max(0);
+        self.msvdd_ocp_milliamps = self.msvdd_ocp_milliamps.max(0);
+        self.clock_lock_min_mhz = self.clock_lock_min_mhz.max(0);
+        self.clock_lock_max_mhz = self.clock_lock_max_mhz.max(0);
+        self.memory_clock_lock_min_mhz = self.memory_clock_lock_min_mhz.max(0);
+        self.memory_clock_lock_max_mhz = self.memory_clock_lock_max_mhz.max(0);
+        self.target_voltage_mv = self.target_voltage_mv.max(0);
+
+        // Only a real request gets clamped into the offered range.
         if self.voltage_rail_max_mv > 0 && caps.voltage_rail_max_mv > 0 {
             self.voltage_rail_max_mv =
                 clamp_i32(self.voltage_rail_max_mv, caps.voltage_rail_min_mv, caps.voltage_rail_max_mv);
@@ -364,9 +380,21 @@ impl TuningProfile {
             self.voltage_rail_floor_mv =
                 clamp_i32(self.voltage_rail_floor_mv, caps.voltage_rail_floor_min_mv, caps.voltage_rail_floor_max_mv);
         }
+        if self.voltage_rail_floor_mv > 0
+            && self.voltage_rail_max_mv > 0
+            && self.voltage_rail_floor_mv > self.voltage_rail_max_mv
+        {
+            self.voltage_rail_floor_mv = self.voltage_rail_max_mv;
+        }
         if self.msvdd_rail_floor_mv > 0 && caps.msvdd_rail_floor_max_mv > 0 {
             self.msvdd_rail_floor_mv =
                 clamp_i32(self.msvdd_rail_floor_mv, caps.msvdd_rail_floor_min_mv, caps.msvdd_rail_floor_max_mv);
+        }
+        if self.msvdd_rail_floor_mv > 0
+            && self.msvdd_rail_max_mv > 0
+            && self.msvdd_rail_floor_mv > self.msvdd_rail_max_mv
+        {
+            self.msvdd_rail_floor_mv = self.msvdd_rail_max_mv;
         }
         if caps.can_set_xbar_offset {
             self.xbar_offset_mhz = clamp_i32(self.xbar_offset_mhz, caps.xbar_offset_min_mhz, caps.xbar_offset_max_mhz);

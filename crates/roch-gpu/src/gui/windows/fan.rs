@@ -25,7 +25,7 @@ use super::{ChildChrome, Placement, WinCtx, content_frame};
 use crate::gui::fan_editor::{self, FanEditor, FanGeom, parse_number};
 use crate::gui::format::one_decimal;
 use crate::gui::theme::{self, BODY, Palette, pal};
-use crate::gui::view_model::{Field, MainViewModel};
+use crate::gui::view_model::{Field, MainViewModel, Readback};
 use crate::gui::widgets::{self, ButtonKind};
 
 const WIDTH: f32 = 560.0;
@@ -345,8 +345,10 @@ impl FanWindow {
         self.point_rows.resize(n, (String::new(), String::new()));
         for i in 0..n {
             let (tid, fid) = (Id::unique(("fan_point", i, 0)), Id::unique(("fan_point", i, 1)));
-            // Never overwrite the box under the caret: its value is half-typed.
-            let focus = ui.memory(|m| (m.has_focus(tid), m.has_focus(fid)));
+            // Never overwrite the box under the caret or on the frame focus leaves it.
+            let focus = ui.memory(|m| {
+                (m.has_focus(tid) || m.had_focus_last_frame(tid), m.has_focus(fid) || m.had_focus_last_frame(fid))
+            });
             let pt = self.editor.points()[i];
             if !focus.0 {
                 self.point_rows[i].0 = dotnet_custom(pt.temperature_c, 0, 0);
@@ -356,6 +358,8 @@ impl FanWindow {
             }
             ui.add_space(1.0);
             let mut commit = false;
+            let mut cancel = false;
+            let escape = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
             ui.horizontal(|ui| {
                 let unit = |ui: &mut Ui, t: &str| {
                     ui.add_space(5.0);
@@ -378,12 +382,20 @@ impl FanWindow {
                     if resp.gained_focus() {
                         self.editor.select_point(i);
                     }
-                    commit |= resp.lost_focus() || widgets::enter_pressed(ui, &resp);
+                    if escape && (resp.has_focus() || resp.lost_focus()) {
+                        ui.memory_mut(|m| m.surrender_focus(id));
+                        cancel = true;
+                    } else {
+                        commit |= resp.lost_focus() || widgets::enter_pressed(ui, &resp);
+                    }
                     unit(ui, if k == 0 { "°C" } else { "%" });
                 }
             });
             ui.add_space(1.0);
-            if commit {
+            if cancel {
+                self.point_rows[i].0 = dotnet_custom(pt.temperature_c, 0, 0);
+                self.point_rows[i].1 = dotnet_custom(pt.fan_percent, 0, 0);
+            } else if commit {
                 self.commit_point(i, vm);
             }
         }
@@ -422,7 +434,8 @@ impl FanWindow {
                 i.time,
             )
         });
-        let inside = pos.is_some_and(|at| rect.contains(at)) && resp.hovered();
+        let enabled = ui.is_enabled();
+        let inside = enabled && pos.is_some_and(|at| rect.contains(at)) && resp.hovered();
         if let Some(at) = pos {
             if pressed && inside {
                 let double =
@@ -432,7 +445,7 @@ impl FanWindow {
                 let e = self.editor.press(&g, x, y, double);
                 edit.curve |= e.curve;
                 edit.selection |= e.selection;
-            } else if ui.is_enabled() && down && moving && self.editor.dragging().is_some() {
+            } else if enabled && down && moving && self.editor.dragging().is_some() {
                 let (x, y) = local(at);
                 let e = self.editor.drag_to(&g, x, y);
                 edit.curve |= e.curve;
@@ -442,10 +455,10 @@ impl FanWindow {
                 edit.curve |= self.editor.remove_at(&g, x, y).curve;
             }
         }
-        if released || !down || !ui.is_enabled() {
+        if released || !down || !enabled {
             self.editor.release();
         }
-        if resp.hovered() {
+        if enabled && resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
 
@@ -466,12 +479,13 @@ impl FanWindow {
         let posted = Arc::clone(&self.posted);
         vm.queue_custom("Applying fans…", move |sh| {
             let errs = sh.service.set_fans(mode, percent, &duties, &curve, zero);
+            let ok = errs.is_empty() || only_notes(&errs);
+            let readback = (ok && sh.service.applied_profile().is_some()).then(|| Readback::gather(sh));
             Box::new(move |vm: &mut MainViewModel| {
-                let ok = errs.is_empty() || only_notes(&errs);
                 let mut text = if errs.is_empty() { describe } else { errs.join("  |  ") };
                 if ok {
                     // Keep the main window's fan controls telling the same story...
-                    vm.sync_fans_from_service(mode, percent, &duties);
+                    vm.sync_fans_with_readback(mode, percent, &duties, readback);
                     // ...and the saved profile: without this the fans are the one setting you can
                     // apply, watch work, reboot, and find gone.
                     let saved = vm.save_fans_to_active_slot(mode, percent, &duties, &curve);

@@ -216,9 +216,14 @@ impl ProfileRecovery {
     /// success or revert on failure (C# `App.TrialProfile`). Returns the apply's messages; only
     /// notes, or none, means the trial was confirmed.
     pub fn trial(&mut self, candidate: &TuningProfile) -> Vec<String> {
+        if self.has_pending() {
+            return vec!["Recover the pending trial before applying another profile.".into()];
+        }
+        let mut began = false;
         // The C# try block: any failure (journal write, confirm) lands in the catch below.
         let attempt = (|| -> Result<Vec<String>> {
             let errors = self.begin(candidate)?;
+            began = true;
             if success(&errors) {
                 self.confirm()?;
                 return Ok(errors);
@@ -236,7 +241,7 @@ impl ProfileRecovery {
         match attempt {
             Ok(messages) => messages,
             Err(e) => {
-                if self.has_pending() {
+                if began && self.has_pending() {
                     let rollback = self.revert();
                     if !success(&rollback) {
                         return vec![format!("{} Recovery failed: {}", e.message, rollback.join("; "))];
@@ -333,6 +338,23 @@ mod tests {
         assert!(ProfileRecovery::new(&dir, "gpu-a", &TuningProfile::default(), applier(log.clone(), 0)).is_err());
         fs::write(&path, "null").unwrap();
         assert!(ProfileRecovery::new(&dir, "gpu-a", &TuningProfile::default(), applier(log, 0)).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trial_refuses_when_pending_without_reverting_prior_trial() {
+        let dir = temp_dir("pending-guard");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let defaults = TuningProfile::default();
+        let mut r = ProfileRecovery::new(&dir, "gpu-a", &defaults, applier(log.clone(), 999)).unwrap();
+        let first = TuningProfile { core_offset_mhz: 45, ..Default::default() };
+        r.begin(&first).unwrap();
+        assert!(r.has_pending());
+        let msgs = r.trial(&TuningProfile { core_offset_mhz: 60, ..Default::default() });
+        assert_eq!(msgs.len(), 1);
+        assert!(r.has_pending(), "existing pending trial must stay pending");
+        assert_eq!(r.pending().unwrap().core_offset_mhz, 45);
+        assert_eq!(*log.lock().unwrap(), vec![45], "must neither apply candidate nor revert prior trial");
         let _ = fs::remove_dir_all(dir);
     }
 }

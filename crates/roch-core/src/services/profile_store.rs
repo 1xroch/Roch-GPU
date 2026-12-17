@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Result;
 use crate::models::{GpuTuningState, TuningProfile, XocLever};
 use crate::util::same_boot;
+use crate::{GpuError, Result};
 
 pub struct ProfileStore {
     root: PathBuf,
@@ -60,6 +60,9 @@ impl ProfileStore {
     }
 
     pub fn load(&self, name: &str) -> Result<Option<TuningProfile>> {
+        if !is_valid_profile_name(name) {
+            return Ok(None);
+        }
         let path = self.path_for(name);
         if !path.exists() {
             return Ok(None);
@@ -72,6 +75,9 @@ impl ProfileStore {
 
     /// Write through a temp file and rename, so a crash mid-write never leaves half a profile.
     pub fn save(&self, profile: &mut TuningProfile) -> Result<()> {
+        if !is_valid_profile_name(&profile.name) {
+            return Err(GpuError::new("Profile name cannot be empty or a reserved system name."));
+        }
         profile.modified_utc = chrono::Utc::now();
         let json = to_indented_json(profile)?;
         let target = self.path_for(&profile.name);
@@ -81,6 +87,9 @@ impl ProfileStore {
     }
 
     pub fn delete(&self, name: &str) -> Result<bool> {
+        if !is_valid_profile_name(name) {
+            return Ok(false);
+        }
         let path = self.path_for(name);
         if !path.exists() {
             return Ok(false);
@@ -123,12 +132,9 @@ impl ProfileStore {
 /// defaults, losing the stock figures recorded on first sight.
 pub(crate) fn write_replacing(target: &Path, bytes: &[u8]) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let tmp = PathBuf::from(format!(
-        "{}.{}-{}.tmp",
-        target.display(),
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let mut tmp_name = target.as_os_str().to_os_string();
+    tmp_name.push(format!(".{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let tmp = PathBuf::from(tmp_name);
     let written = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
@@ -164,6 +170,40 @@ pub fn sanitize_file_name(name: &str) -> String {
             },
         )
         .collect()
+}
+
+fn is_valid_profile_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return false;
+    }
+    let stem = sanitize_file_name(trimmed);
+    let base = stem.trim_end_matches([' ', '.']).split('.').next().unwrap_or("");
+    !matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Where profiles and settings live. The folder was named for the tool's old name; renaming it
@@ -431,6 +471,15 @@ impl LeversOnCard {
         // can vouch for it.
         let check = |readable: bool, matches: bool| if readable { matches } else { same_boot };
         let floor_ok = |live_mv: i32, want: i32| live_mv <= 0 || want <= 0 || live_mv == want;
+        let rail_ok = |live_max: i32, live_floor: i32, want_max: i32, want_floor: i32| {
+            if want_max > 0 {
+                check(live_max > 0, live_max == want_max && floor_ok(live_floor, want_floor))
+            } else if want_floor > 0 {
+                check(live_floor > 0, live_floor == want_floor)
+            } else {
+                false
+            }
+        };
         let mut on = XocLever::NONE;
         let mut keep = |lever: XocLever, ok: bool| {
             if self.levers().has(lever) && ok {
@@ -439,19 +488,16 @@ impl LeversOnCard {
         };
         keep(
             XocLever::NVVDD,
-            check(
-                live.voltage_rail_max_mv > 0,
-                live.voltage_rail_max_mv == self.voltage_rail_max_mv
-                    && floor_ok(live.voltage_rail_floor_mv, self.voltage_rail_floor_mv),
+            rail_ok(
+                live.voltage_rail_max_mv,
+                live.voltage_rail_floor_mv,
+                self.voltage_rail_max_mv,
+                self.voltage_rail_floor_mv,
             ),
         );
         keep(
             XocLever::MSVDD,
-            check(
-                live.msvdd_rail_max_mv > 0,
-                live.msvdd_rail_max_mv == self.msvdd_rail_max_mv
-                    && floor_ok(live.msvdd_rail_floor_mv, self.msvdd_rail_floor_mv),
-            ),
+            rail_ok(live.msvdd_rail_max_mv, live.msvdd_rail_floor_mv, self.msvdd_rail_max_mv, self.msvdd_rail_floor_mv),
         );
         keep(
             XocLever::NVVDD_OCP,
@@ -618,6 +664,15 @@ mod tests {
         assert_eq!(rec.still_on_card(&moved, Some(1_000_000)), XocLever::NVVDD_OCP | XocLever::MEMORY_CLOCK);
         // A lever never recorded is never taken over.
         assert_eq!(LeversOnCard::default().still_on_card(&live(), Some(0)), XocLever::NONE);
+        // Floor-only rail: ceiling stays at stock (0 requested), floor is checked directly.
+        let floor_only = TuningProfile { voltage_rail_floor_mv: 850, ..Default::default() };
+        let floor_rec = LeversOnCard::new(XocLever::NVVDD, &floor_only, 1_000_000);
+        let stock_max_with_floor =
+            GpuTuningState { voltage_rail_max_mv: 1035, voltage_rail_floor_mv: 850, ..Default::default() };
+        assert_eq!(floor_rec.still_on_card(&stock_max_with_floor, Some(2_000_000)), XocLever::NVVDD);
+        let moved_floor =
+            GpuTuningState { voltage_rail_max_mv: 1035, voltage_rail_floor_mv: 700, ..Default::default() };
+        assert_eq!(floor_rec.still_on_card(&moved_floor, Some(1_000_000)), XocLever::NONE);
     }
 
     #[test]

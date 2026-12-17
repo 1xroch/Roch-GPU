@@ -144,7 +144,10 @@ mod imp {
 /// behind by a crash answers nobody, so it cannot keep the next launch out.
 #[cfg(not(windows))]
 mod imp {
+    use std::fs::OpenOptions;
     use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::io::AsRawFd as _;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -158,27 +161,50 @@ mod imp {
     fn socket_path() -> PathBuf {
         match std::env::var_os("XDG_RUNTIME_DIR") {
             Some(dir) => PathBuf::from(dir).join("roch-gpu.sock"),
-            // No per-user directory (a service, or sudo), so the number keeps users apart.
+            // No per-user directory (a service, or sudo), so create a private 0700 subdir per UID.
             None => {
-                use std::os::unix::fs::MetadataExt;
                 let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
-                std::env::temp_dir().join(format!("roch-gpu-{uid}.sock"))
+                let dir = std::env::temp_dir().join(format!("roch-gpu-{uid}"));
+                let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+                if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                    dir.join("roch-gpu.sock")
+                } else {
+                    std::env::temp_dir().join(format!("roch-gpu-{uid}.sock"))
+                }
             }
         }
+    }
+
+    fn lock_path(socket: &Path) -> PathBuf {
+        socket.with_extension("lock")
     }
 
     pub(super) fn bind(path: &Path) -> Option<UnixListener> {
         // A stale socket from a crashed run refuses the connection and is safe to replace.
         let _ = std::fs::remove_file(path);
-        UnixListener::bind(path).ok()
+        let listener = UnixListener::bind(path).ok()?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        Some(listener)
     }
 
     pub fn claim() -> bool {
         let path = socket_path();
+        let lock = OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(lock_path(&path)).ok();
+        if let Some(ref f) = lock {
+            // SAFETY: `f` is an open descriptor owned by this call; LOCK_EX serializes stale-socket
+            // replacement across concurrent launches, and releases when `lock` drops.
+            unsafe {
+                libc::flock(f.as_raw_fd(), libc::LOCK_EX);
+            }
+        }
         // Binding comes first because only one of two launches at the same moment can win it. Removing
         // the file is for when that fails and nothing answers: what a crashed run left behind.
         let listener = match UnixListener::bind(&path) {
-            Ok(listener) => Some(listener),
+            Ok(listener) => {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                Some(listener)
+            }
             Err(_) if UnixStream::connect(&path).is_ok() => return false,
             Err(_) => bind(&path),
         };

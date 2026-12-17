@@ -271,7 +271,7 @@ impl TelemetryTable {
         }
 
         t.group("Fans");
-        let fans = first.fan_rpms.len().max(1);
+        let fans = first.fan_rpms.len().max(first.fan_percents.len()).max(1);
         for i in 0..fans {
             let rpm = if fans == 1 { "Speed".to_owned() } else { format!("Fan {}", i + 1) };
             let pct = if fans == 1 { "Duty".to_owned() } else { format!("Fan {} duty", i + 1) };
@@ -402,6 +402,8 @@ impl TelemetryTable {
         }
         if t.fan_rpms.is_empty() {
             self.put("fanrpm0", t.fan_rpm);
+        }
+        if t.fan_percents.is_empty() {
             self.put("fanpct0", t.fan_percent);
         }
 

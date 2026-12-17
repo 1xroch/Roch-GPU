@@ -298,7 +298,7 @@ type QueryInterfaceFn = unsafe extern "C" fn(u32) -> *mut c_void;
 struct Lib {
     _lib: roch_core::native::Library,
     query: QueryInterfaceFn,
-    /// Resolved entry points, as DelegateFactory caches its delegates. Absent ids are not cached.
+    /// Resolved entry points (0 = absent), as the loaded driver's export table is static.
     cache: Mutex<HashMap<u32, usize>>,
 }
 
@@ -331,9 +331,7 @@ pub fn query_interface(id: u32) -> *mut c_void {
     }
     // SAFETY: the export takes a plain integer id and returns a pointer or null.
     let p = unsafe { (lib.query)(id) };
-    if !p.is_null()
-        && let Ok(mut cache) = lib.cache.lock()
-    {
+    if let Ok(mut cache) = lib.cache.lock() {
         cache.insert(id, p as usize);
     }
     p

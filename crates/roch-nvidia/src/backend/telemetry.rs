@@ -36,7 +36,7 @@ impl NvidiaBackend {
     /// only feed the fan curve.
     pub(super) fn read_temperature_only_impl(&mut self, gpu: usize) -> Result<GpuTelemetry> {
         let g = self.gpu(gpu)?;
-        let mut temp = 0.0;
+        let mut temp = f64::NAN;
         if let Ok(sensors) = nvapi::thermal_settings(g) {
             for s in sensors {
                 if s.target == TARGET_GPU {
@@ -47,84 +47,102 @@ impl NvidiaBackend {
         Ok(GpuTelemetry { temperature_c: temp, ..GpuTelemetry::default() })
     }
 
-    /// Drop the remembered clock window when the NVML session has been reopened, which only happens
-    /// after a driver reset — and a driver reset clears the lock. Without this the window would keep
-    /// reporting a range nothing is holding.
+    /// Drop remembered NVML locks and caps when the NVML session has been reopened, which only
+    /// happens after a driver reset — and a driver reset clears every lock. Without this the UI
+    /// would keep reporting a range or voltage cap nothing is holding.
     pub(super) fn forget_lock_across_driver_reset(&mut self) {
         let epoch = nvml::session_epoch();
-        // A driver reset is every card's: each one's window is gone.
+        let mut any_nvml_cleared = false;
+        // A driver reset is every card's: each one's locks are gone.
         for lock in self.clock_locks.values_mut().filter(|l| l.epoch != epoch) {
             lock.epoch = epoch;
             (lock.min_mhz, lock.max_mhz) = (0, 0);
+            if lock.nvml_cap_mhz > 0 {
+                any_nvml_cleared = true;
+            }
+            lock.nvml_cap_mhz = 0;
+            lock.nvml_cap_voltage_mv = 0;
+        }
+        if any_nvml_cleared && self.voltage_lock_mechanism.starts_with("NVML") {
+            self.voltage_lock_mechanism = "none".into();
         }
     }
 
-    /// RTX 50's hot spot, which no driver call reports: read from its register
-    /// ([`private::BLACKWELL_HOTSPOT_REGISTER`]), read-only, once the edge register has confirmed
-    /// the register map against the public GPU temperature. NaN until then, on other cards, and
-    /// while the map does not match. A confirmation is remembered for the session; a failed check
-    /// is not, and runs again on the next sample (one register read): a card first sampled mid-load
-    /// can miss it, and remembering that hid its hot spot and memory chips for the whole session.
-    fn blackwell_hotspot(&mut self, gpu: usize, g: GpuHandle, gpu_temperature_c: f64) -> f64 {
+    /// Confirm the Blackwell register map (once per RTX 50) and read the hot spot plus GDDR6X/7
+    /// chip temperatures in a single batched `FN_REGISTER_OP` call whenever possible.
+    fn blackwell_hotspot_and_mem_chips(
+        &mut self,
+        gpu: usize,
+        g: GpuHandle,
+        gpu_temperature_c: f64,
+        want_hotspot: bool,
+    ) -> (f64, Vec<SupplementalSensor>) {
         match self.blackwell_hotspot_map.get(&gpu) {
             Some(true) => {}
-            Some(false) => return f64::NAN, // not an RTX 50
+            Some(false) => return (f64::NAN, Vec::new()), // not an RTX 50
             None => {
                 if !private::is_geforce_rtx_50(&self.device_name(gpu)) {
                     self.blackwell_hotspot_map.insert(gpu, false);
-                    return f64::NAN;
+                    return (f64::NAN, Vec::new());
                 }
                 let confirmed = gpu_temperature_c > 0.0
                     && private::read_register(g, private::BLACKWELL_EDGE_REGISTER)
                         .is_ok_and(|edge| private::blackwell_map_confirmed(edge, gpu_temperature_c));
                 if !confirmed {
-                    return f64::NAN; // try again next sample
+                    return (f64::NAN, Vec::new()); // try again next sample
                 }
                 self.blackwell_hotspot_map.insert(gpu, true);
             }
         }
-        private::read_register(g, private::BLACKWELL_HOTSPOT_REGISTER)
-            .ok()
-            .and_then(|raw| private::blackwell_hotspot(raw, gpu_temperature_c))
-            .unwrap_or(f64::NAN)
-    }
 
-    /// Each memory chip's temperature, as Temperatures rows ("Memory chip A0"), on a card whose
-    /// register map the hot spot already confirmed (so RTX 50 only, and never on a chip laid out
-    /// differently) and whose memory is GDDR6X or GDDR7. Which partitions exist is found once, and
-    /// tried again on later samples while none answers; each sample then reads every partition's
-    /// status and data words in one batched call, so the live word of each pair is chosen afresh.
-    /// Back-of-board chips get rows of their own only once they read differently from the front
-    /// ([`private::chip_rows`]). Read-only.
-    fn memory_chip_sensors(&mut self, gpu: usize, g: GpuHandle) -> Vec<SupplementalSensor> {
-        if self.blackwell_hotspot_map.get(&gpu) != Some(&true) {
-            return Vec::new();
-        }
         let state = self.memory_chips.entry(gpu).or_insert_with(|| super::MemoryChipState {
             supported: nvapi::ram_type(g).is_ok_and(private::memory_reports_chip_temperatures),
             ..Default::default()
         });
-        if !state.supported {
-            return Vec::new();
-        }
-        if state.layout.partitions.is_empty() {
+        if state.supported && state.layout.partitions.is_empty() {
             let registers = private::memory_layout_registers();
             state.layout = private::memory_layout(private::register_snapshot(g, &registers));
         }
-        let read = private::register_snapshot(g, &private::memory_chip_registers(&state.layout));
-        let chips = private::read_memory_chips(&state.layout, read);
-        private::chip_rows(&chips, &mut state.backs_differ)
-            .into_iter()
-            .map(|(id, name, celsius)| SupplementalSensor::new(format!("nv:memchip-{id}"), name, "°C", celsius))
-            .collect()
+
+        let mut regs = Vec::new();
+        if want_hotspot {
+            regs.push(private::BLACKWELL_HOTSPOT_REGISTER);
+        }
+        let read_chips = state.supported && !state.layout.partitions.is_empty();
+        if read_chips {
+            regs.extend(private::memory_chip_registers(&state.layout));
+        }
+        if regs.is_empty() {
+            return (f64::NAN, Vec::new());
+        }
+
+        let snap = private::register_snapshot(g, &regs);
+        let hotspot = if want_hotspot {
+            snap(private::BLACKWELL_HOTSPOT_REGISTER)
+                .and_then(|raw| private::blackwell_hotspot(raw, gpu_temperature_c))
+                .unwrap_or(f64::NAN)
+        } else {
+            f64::NAN
+        };
+        let sensors = if read_chips {
+            let chips = private::read_memory_chips(&state.layout, &snap);
+            private::chip_rows(&chips, &mut state.backs_differ)
+                .into_iter()
+                .map(|(id, name, celsius)| SupplementalSensor::new(format!("nv:memchip-{id}"), name, "°C", celsius))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (hotspot, sensors)
     }
 
     pub(super) fn read_telemetry_impl(&mut self, gpu: usize) -> Result<GpuTelemetry> {
         self.forget_lock_across_driver_reset();
         let g = self.gpu(gpu)?;
 
-        // Measured rail currents: one private call, only while something is on screen to show them.
-        let rails = private::read_power_rails(g);
+        // Measured rail currents: one private call, caching the winning payload shape per GPU.
+        let shape_hint = self.power_rail_shape.entry(gpu).or_insert(None);
+        let rails = private::read_power_rails_cached(g, shape_hint);
         let rail_amps: Vec<f64> = rails.iter().map(|r| r.milliamps as f64 / 1000.0).collect();
         let rail_volts: Vec<f64> = rails.iter().map(|r| r.microvolts as f64 / 1_000_000.0).collect();
 
@@ -137,7 +155,7 @@ impl NvidiaBackend {
             mem = c.clocks[DOMAIN_MEMORY as usize].frequency_khz as f64 / 1000.0;
         }
 
-        let (mut temp, mut hotspot, mut mem_temp) = (0.0, f64::NAN, f64::NAN);
+        let (mut temp, mut hotspot, mut mem_temp) = (f64::NAN, f64::NAN, f64::NAN);
         if let Ok(sensors) = nvapi::thermal_settings(g) {
             for s in sensors {
                 if s.target == TARGET_GPU {
@@ -160,20 +178,20 @@ impl NvidiaBackend {
                 mem_temp = mj;
             }
         }
+        let (bw_hotspot, mem_chip_sensors) = self.blackwell_hotspot_and_mem_chips(gpu, g, temp, hotspot.is_nan());
         if hotspot.is_nan() {
-            hotspot = self.blackwell_hotspot(gpu, g, temp);
+            hotspot = bw_hotspot;
         }
 
         let voltage = nvapi::current_voltage_uv(g).map(|uv| uv as f64 / 1000.0).unwrap_or(f64::NAN);
 
-        // Board watts. NVAPI's power families report per-cent-mille of the limit and no watts at
-        // all, so this is the one figure that has to come from NVML.
+        // Board watts and current PCIe link in one NVML lock/handle lookup.
         let nvml_index = self.nvml_index_for(gpu);
-        let watts = nvml::power_watts(nvml_index);
+        let (watts, pcie) = nvml::telemetry_snapshot(nvml_index);
 
-        // Measured per-rail voltages. The rail status call reports the same number for every rail,
-        // so the ADC is the only source that tells NVVDD and MSVDD apart.
-        let uv = private::read_rail_voltages_uv(g);
+        // Measured per-rail voltages (reusing the cached rail mask so VOLT_RAILS_GET_INFO is skipped).
+        let rail_mask = self.rail_mask_for(gpu, g);
+        let uv = private::read_rail_voltages_uv_with_mask(g, rail_mask);
         let nvvdd_mv = uv.get(&private::RAIL_NVVDD).map(|&v| v as f64 / 1000.0).unwrap_or(f64::NAN);
         let msvdd_mv = uv.get(&private::RAIL_MSVDD).map(|&v| v as f64 / 1000.0).unwrap_or(f64::NAN);
 
@@ -204,16 +222,18 @@ impl NvidiaBackend {
             .unwrap_or(0.0);
 
         let (mut fan_pcts, mut fan_rpms) = (Vec::new(), Vec::new());
-        if let Ok(coolers) = wrapper::coolers(g) {
-            for c in coolers {
-                fan_pcts.push(c.current_level as f64);
-                fan_rpms.push(c.current_rpm as f64);
+        let cooler_kind = self.cooler_api.entry(gpu).or_default();
+        if let Ok(fans) = wrapper::fan_status(g, cooler_kind) {
+            for (level, rpm) in fans {
+                fan_pcts.push(level as f64);
+                fan_rpms.push(if rpm >= 0 { rpm as f64 } else { f64::NAN });
             }
         }
 
         let pstate = nvapi::current_pstate(g).map(perf_state_text).unwrap_or_default();
         let limit_flags = nvapi::performance_limit(g).ok();
         let limit = limit_flags.map(limit_text).unwrap_or_default();
+        let skip_thermal_limit = self.caps_cache.get(&gpu).is_some_and(|c| !c.can_set_temp_limit);
         let mut supplemental_sensors = supplemental::read(
             g,
             nvml_index,
@@ -222,9 +242,11 @@ impl NvidiaBackend {
                 memory,
                 clocks: clocks.as_deref(),
                 limit_flags,
+                pcie: Some(pcie),
+                skip_thermal_limit,
             },
         );
-        supplemental_sensors.extend(self.memory_chip_sensors(gpu, g));
+        supplemental_sensors.extend(mem_chip_sensors);
 
         Ok(GpuTelemetry {
             core_clock_mhz: core,
@@ -254,6 +276,7 @@ impl NvidiaBackend {
     }
 
     pub(super) fn read_tuning_state_impl(&mut self, gpu: usize) -> Result<GpuTuningState> {
+        self.forget_lock_across_driver_reset();
         let g = self.gpu(gpu)?;
         let (mut core, mut mem) = (0, 0);
         if let Ok(ps) = nvapi::pstates20(g)
@@ -312,10 +335,10 @@ impl NvidiaBackend {
             fan_pct = coolers.iter().map(|c| c.current_level).max().unwrap_or(0);
         }
 
-        // One pass for both rails: reading them separately cost three extra driver calls and ~16 KB
-        // of marshalling per read, on a path the GUI hits after every Apply.
+        // One pass for both rails (using the cached rail mask).
         let (mut rail_max, mut msvdd_max, mut rail_floor, mut msvdd_floor) = (0, 0, 0, 0);
-        for rail in private::read_volt_rails(g) {
+        let rail_mask = self.rail_mask_for(gpu, g);
+        for rail in private::read_volt_rails_with_mask(g, rail_mask) {
             if rail.index == private::RAIL_NVVDD {
                 rail_max = rail.max_uv as i32 / 1000;
                 rail_floor = rail.min_uv as i32 / 1000;
@@ -328,6 +351,8 @@ impl NvidiaBackend {
         let sys = private::read_domain_offset_mhz(g, private::SLOT_SYS);
         let video = private::read_domain_offset_mhz(g, private::SLOT_VIDEO);
         let xbar = private::read_xbar_offset_mhz(g);
+        let ocp = private::read_ocp_channels(g);
+        let ocp_slot = |slot: i32| ocp.iter().find(|c| c.slot == slot).map(|c| c.value).unwrap_or(0);
 
         Ok(GpuTuningState {
             core_offset_mhz: core,
@@ -339,8 +364,8 @@ impl NvidiaBackend {
             xbar_offset_mhz: xbar,
             sys_offset_mhz: sys,
             video_offset_mhz: video,
-            nvvdd_ocp_milliamps: ocp_now(g, private::OCP_SLOT_NVVDD),
-            msvdd_ocp_milliamps: ocp_now(g, private::OCP_SLOT_MSVDD),
+            nvvdd_ocp_milliamps: ocp_slot(private::OCP_SLOT_NVVDD),
+            msvdd_ocp_milliamps: ocp_slot(private::OCP_SLOT_MSVDD),
             locked_clock_min_mhz: self.clock_lock_of(gpu).min_mhz,
             locked_clock_max_mhz: self.clock_lock_of(gpu).max_mhz,
             power_limit_percent: power,
@@ -431,14 +456,9 @@ impl NvidiaBackend {
     }
 }
 
-/// `list.Max()`, or 0 for an empty list.
+/// Highest finite, non-negative entry, or 0 for an empty list.
 fn max_or_zero(v: &[f64]) -> f64 {
-    v.iter().copied().reduce(f64::max).unwrap_or(0.0)
-}
-
-/// One OCP channel's limit as the card reports it now; 0 when unreadable.
-pub(super) fn ocp_now(g: GpuHandle, slot: i32) -> i32 {
-    private::read_ocp_channels(g).iter().find(|c| c.slot == slot).map(|c| c.value).unwrap_or(0)
+    v.iter().copied().filter(|x| x.is_finite() && *x >= 0.0).reduce(f64::max).unwrap_or(0.0)
 }
 
 #[cfg(test)]

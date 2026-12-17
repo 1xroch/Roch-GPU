@@ -337,26 +337,28 @@ impl VfEditor {
 
     /// Pointer moved with the button held. Returns true when the curve changed.
     pub fn drag_to(&mut self, g: &VfGeom, y: f64, shift: bool, ctrl: bool) -> bool {
-        let (Some(i), Some(start)) = (self.drag, self.drag_start_all.as_ref()) else { return false };
+        let new_freq = self.freq_from_y(g, y).max(0);
+        let (Some(i), Some(start)) = (self.drag, self.drag_start_all.as_deref()) else { return false };
         if i >= self.points.len() || start.len() != self.points.len() {
             return false;
         }
-        let start = start.clone();
-        let new_freq = self.freq_from_y(g, y).max(0);
         if shift {
             // This point and everything to its right, by the same amount.
             let delta = new_freq - self.drag_start_mhz;
-            for (p, s) in self.points.iter_mut().zip(&start).skip(i) {
+            for (p, s) in self.points.iter_mut().zip(start).skip(i) {
                 p.live_mhz = s.saturating_add(delta).max(0);
             }
         } else {
             self.points[i].live_mhz = new_freq;
             // Restore the untouched tail first, so letting go of Ctrl un-flattens.
-            for (p, s) in self.points.iter_mut().zip(&start).skip(i + 1) {
+            for (p, s) in self.points.iter_mut().zip(start).skip(i + 1) {
                 p.live_mhz = *s;
             }
             if ctrl {
-                self.flatten_from_index(i);
+                let target = self.points[i].live_mhz;
+                for p in self.points.iter_mut().skip(i + 1) {
+                    p.live_mhz = target;
+                }
             }
         }
         true

@@ -159,12 +159,17 @@ impl Shared {
 }
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
+static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Append a timestamped line, keeping one previous log and capping the live one: a driver that
 /// fails every poll would otherwise fill the disk overnight. Never fails loudly.
 pub fn log_line(path: &std::path::Path, line: &str) {
+    // Avoid deadlocking if a panic hook logs while the same thread already holds LOG_LOCK.
+    let _guard = if std::thread::panicking() { LOG_LOCK.try_lock().ok() } else { Some(lock(&LOG_LOCK)) };
     if fs::metadata(path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
-        let old = PathBuf::from(format!("{}.old", path.display()));
+        let mut old = path.as_os_str().to_os_string();
+        old.push(".old");
+        let old = PathBuf::from(old);
         let _ = fs::remove_file(&old);
         let _ = fs::rename(path, &old);
     }

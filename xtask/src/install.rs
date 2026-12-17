@@ -25,14 +25,33 @@ fn prefix_from(args: &[String]) -> Result<PathBuf> {
     }
 }
 
+/// Quote and escape one argument for a Desktop Entry `Exec=` line.
+fn exec_argument(argument: &str) -> String {
+    let mut quoted = String::from("\"");
+    for c in argument.chars() {
+        match c {
+            '"' | '`' | '$' => {
+                quoted.push_str("\\\\");
+                quoted.push(c);
+            }
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '%' => quoted.push_str("%%"),
+            '\n' | '\r' => quoted.push(' '),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 /// The launcher entry. Quoted because the spec requires it for anything but plain characters, and a
 /// prefix can be any path.
 fn desktop_entry(command: &Path) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Roch GPU\nGenericName=GPU tuning\n\
-         Comment=GPU tuning and monitoring: clocks, voltage, power, fans\nExec=\"{}\"\nIcon=RochGPU\nTerminal=false\n\
+         Comment=GPU tuning and monitoring: clocks, voltage, power, fans\nExec={}\nIcon=RochGPU\nTerminal=false\n\
          Categories=Settings;HardwareSettings;\nStartupWMClass=RochGPU\n",
-        command.display()
+        exec_argument(&command.to_string_lossy())
     )
 }
 
@@ -42,18 +61,21 @@ fn put_file(source: &[u8], target: &Path, executable: bool) -> Result<()> {
     let folder = target.parent().ok_or("Invalid install path")?;
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let pending = folder.join(format!(".rochgpu-pending-{}", std::process::id()));
-    std::fs::write(&pending, source).map_err(|e| format!("{}: {e}", pending.display()))?;
-    #[cfg(unix)]
-    if executable {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    }
-    #[cfg(not(unix))]
-    let _ = executable;
-    std::fs::rename(&pending, target).map_err(|e| {
+    let write_res = (|| -> Result<()> {
+        std::fs::write(&pending, source).map_err(|e| format!("{}: {e}", pending.display()))?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        std::fs::rename(&pending, target).map_err(|e| format!("{}: {e}", target.display()))
+    })();
+    if write_res.is_err() {
         let _ = std::fs::remove_file(&pending);
-        format!("{}: {e}", target.display())
-    })
+    }
+    write_res
 }
 
 pub fn install(args: &[String]) -> Result<()> {

@@ -219,7 +219,7 @@ impl Driver for Session {
     }
     fn write(&mut self, adapter: i32, pairs: &[(usize, i32)], count: i32) -> Result<()> {
         let get = need(self.api.od8_setting_set, "Setting_Set").map_err(|e| e.to_string())?;
-        if ![75, 77].contains(&count) || pairs.iter().any(|(id, _)| *id >= OD8_COUNT) {
+        if ![75, 77].contains(&count) || pairs.iter().any(|(id, _)| *id >= (count as usize).min(OD8_COUNT)) {
             return Err("Invalid OD8 write shape".into());
         }
         let mut set = [0i32; 1 + OD8_COUNT * 3];

@@ -93,10 +93,28 @@ fn dispatch(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> CliResult<i32> {
-    // Before the backend: this is how a machine gets ready to use one, and it talks to no driver.
+    // Before the backend: commands that touch no GPU work even without a supported card.
     #[cfg(target_os = "linux")]
     if args[0].eq_ignore_ascii_case("setup") {
         return Ok(crate::linux_setup::run(opts, out, err));
+    }
+    let verb = args[0].to_lowercase();
+    match verb.as_str() {
+        "list-profiles" => {
+            let store = ProfileStore::new(store_root)?;
+            for n in store.list_profile_names() {
+                outln!(out, "{n}");
+            }
+            return Ok(0);
+        }
+        "startup" if !startup_task::is_supported() || !opts.contains("enable") => {
+            return startup_without_gpu(opts, out, err);
+        }
+        "info" | "sensors" | "monitor" | "apply" | "apply-profile" | "reset" | "domains" | "diag" | "startup" => {}
+        _ => {
+            usage(out);
+            return Ok(2);
+        }
     }
 
     let mock = opts.contains("mock");
@@ -109,7 +127,7 @@ fn dispatch(
     let svc = std::sync::Arc::new(TuningService::new(backend));
     let store = ProfileStore::new(store_root)?;
 
-    match args[0].to_lowercase().as_str() {
+    match verb.as_str() {
         "info" => {
             start(&svc, &store, gpu)?;
             info(&svc, out)
@@ -139,12 +157,6 @@ fn dispatch(
             start(&svc, &store, gpu)?;
             apply_profile(&svc, &store, name, out, err)
         }
-        "list-profiles" => {
-            for n in store.list_profile_names() {
-                outln!(out, "{n}");
-            }
-            Ok(0)
-        }
         "reset" => {
             start(&svc, &store, gpu)?;
             svc.reset_to_defaults()?;
@@ -173,10 +185,7 @@ fn dispatch(
             Ok(0)
         }
         "startup" => startup(&svc, &store, opts, out, err),
-        _ => {
-            usage(out);
-            Ok(2)
-        }
+        _ => unreachable!(),
     }
 }
 
@@ -492,8 +501,10 @@ fn fmt_sensor(value: f64, unit: &str) -> String {
 }
 
 fn monitor(svc: &TuningService, store: &ProfileStore, o: &Opts, out: &mut dyn Write) -> CliResult<i32> {
-    let interval = o.get("interval").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(1000);
-    outln!(out, "Ctrl+C to stop.");
+    let interval = o.get("interval").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(1000).max(100) as u64;
+    if writeln!(out, "Ctrl+C to stop.").is_err() {
+        return Ok(0);
+    }
 
     // The stock-ceiling estimate is only fed while something is polling, and the GUI's monitor is
     // usually closed. Carrying it through the same store the GUI uses means a load run from here
@@ -504,14 +515,16 @@ fn monitor(svc: &TuningService, store: &ProfileStore, o: &Opts, out: &mut dyn Wr
 
     console::install_ctrl_c_handler();
     let events = svc.subscribe();
-    svc.start_polling(interval.max(0) as u64)?;
+    svc.start_polling(interval)?;
     while !console::ctrl_c_pressed() {
         let t = match events.recv_timeout(Duration::from_millis(100)) {
             Ok(ServiceEvent::Telemetry(t)) => t,
             Ok(ServiceEvent::Log(_)) | Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        outln!(out, "{}", fmt_telemetry(&t));
+        if writeln!(out, "{}", fmt_telemetry(&t)).is_err() {
+            break;
+        }
         let stock_moved = svc.observed_max_voltage_mv() > recorded;
         let boost_moved = svc.observed_max_boosted_voltage_mv() > recorded_boost;
         if !stock_moved && !boost_moved {
@@ -702,6 +715,7 @@ pub fn build_apply_profile(
         (XocLever::CLOCK_RANGE, &["clock-min", "clock-max"]),
         (XocLever::MEMORY_CLOCK, &["mem-min", "mem-max"]),
     ];
+    p.xoc_armed = XocLever::NONE;
     for (lever, flags) in arms {
         if flags.iter().any(|f| o.contains(f)) {
             p.xoc_armed |= lever;
@@ -719,6 +733,7 @@ pub fn build_apply_profile(
             // "--fan 60" is every fan; "--fan 60,80,80" is one duty each, in cooler order.
             let parts: Vec<&str> = fan.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
             if parts.len() == 1 {
+                p.fixed_fan_percents.clear();
                 p.fixed_fan_percent = int(parts[0])?;
             } else {
                 p.fixed_fan_percents = parts.iter().map(|s| int(s)).collect::<CliResult<Vec<i32>>>()?;
@@ -798,13 +813,7 @@ pub fn report(errs: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
     1
 }
 
-fn startup(
-    svc: &std::sync::Arc<TuningService>,
-    store: &ProfileStore,
-    o: &Opts,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> CliResult<i32> {
+fn startup_without_gpu(o: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> CliResult<i32> {
     if !startup_task::is_supported() {
         outln!(err, "Not supported on this platform.");
         return Ok(1);
@@ -817,6 +826,21 @@ fn startup(
         startup_task::unregister()?;
         outln!(out, "Startup task removed.");
         return Ok(0);
+    }
+    outln!(err, "use --enable <profile> | --disable | --status");
+    Ok(2)
+}
+
+fn startup(
+    svc: &std::sync::Arc<TuningService>,
+    store: &ProfileStore,
+    o: &Opts,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> CliResult<i32> {
+    if !startup_task::is_supported() {
+        outln!(err, "Not supported on this platform.");
+        return Ok(1);
     }
     if let Some(prof) = o.get("enable") {
         let exe = std::env::current_exe().map_err(|e| GpuError::context("cannot resolve own path", e))?;
@@ -910,6 +934,7 @@ fn confirm_for_startup(
 /// measurement afterwards rather than the call's return: this family will accept a value and not
 /// move, which is exactly what a 4070 Ti's crossbar does.
 fn domains(svc: &TuningService, gpu: usize, o: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> CliResult<i32> {
+    initialize(svc, gpu)?;
     svc.with_backend(|b| {
         let name = b.backend_name();
         let Some(nv) = nv_domains::nvidia(b) else {
@@ -1360,6 +1385,18 @@ mod tests {
         assert_eq!(p.fan_mode, FanMode::Auto);
         let (p, _) = build_apply_profile(TuningProfile::default(), &caps, &Opts::parse(&args("--fan 45"))).unwrap();
         assert!(p.fixed_fan_percents.is_empty() && p.fixed_fan_percent == 45, "one duty is every fan");
+        let with_per_fan = TuningProfile {
+            fixed_fan_percent: 60,
+            fixed_fan_percents: vec![60, 75],
+            xoc_armed: XocLever::NVVDD,
+            ..Default::default()
+        };
+        let (p, _) = build_apply_profile(with_per_fan, &caps, &Opts::parse(&args("--fan 50"))).unwrap();
+        assert!(
+            p.fixed_fan_percents.is_empty() && p.fixed_fan_percent == 50,
+            "single --fan clears stale per-fan duties"
+        );
+        assert!(p.xoc_armed.is_empty(), "unspecified levers stay disarmed");
         assert!(matches!(
             build_apply_profile(TuningProfile::default(), &caps, &Opts::parse(&args("--fan ,"))),
             Err(CliError::BadNumber)

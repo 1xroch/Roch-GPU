@@ -208,7 +208,8 @@ fn measured_size(shared: &Shared, vm: &mut MainViewModel) -> (f32, f32) {
     let prefs = preferences::Prefs::from_json(&settings.ui_preferences, settings.dark_mode, settings.poll_interval_ms);
     let ctx = egui::Context::default();
     theme::install_fonts(&ctx, &prefs.font_family);
-    theme::apply(&ctx, &prefs, prefs.theme.is_dark(native::system_dark()));
+    let dark = prefs.theme.is_dark(prefs.theme == preferences::ThemeMode::System && native::system_dark());
+    theme::apply(&ctx, &prefs, dark);
     ctx.set_zoom_factor(prefs.ui_scale);
     let width = main_window::width();
     let mut height = main_window::MIN_HEIGHT;
@@ -223,7 +224,8 @@ fn measured_size(shared: &Shared, vm: &mut MainViewModel) -> (f32, f32) {
         // Nothing will ever paint this pass, and egui insists on being told so.
         output.textures_delta.clear();
     }
-    (width, height.clamp(main_window::MIN_HEIGHT, TALLEST).round())
+    let scale = prefs.ui_scale;
+    ((width * scale).round(), (height.max(main_window::MIN_HEIGHT) * scale).min(TALLEST).round())
 }
 
 /// Wake the window for something another thread just delivered (a sample, a job's result): one

@@ -97,10 +97,15 @@ impl SettingsWindow {
                             .button("Settings file")
                             .on_hover_text("Open the folder that holds settings.json")
                             .clicked()
-                            && let Some(folder) = shared.store.settings_path().parent()
-                            && let Err(error) = super::native::shell_open(&folder.display().to_string())
                         {
-                            shared.log(&error);
+                            let settings_path = shared.store.settings_path();
+                            let folder = settings_path
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| std::path::Path::new("."));
+                            if let Err(error) = super::native::shell_open_path(folder) {
+                                shared.log(&error);
+                            }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Close").clicked() {
@@ -475,25 +480,28 @@ impl SettingsWindow {
     }
 }
 
+fn settings_mono_family() -> egui::FontFamily {
+    static FAMILY: std::sync::OnceLock<egui::FontFamily> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| egui::FontFamily::Name("settings-mono".into())).clone()
+}
+
+fn settings_bold_family() -> egui::FontFamily {
+    static FAMILY: std::sync::OnceLock<egui::FontFamily> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| egui::FontFamily::Name("settings-bold".into())).clone()
+}
+
 fn settings_style(ui: &mut Ui, palette: &Palette) {
     let style = ui.style_mut();
     style.spacing.item_spacing = vec2(8.0, 6.0);
     style.spacing.button_padding = vec2(8.0, 3.0);
     style.spacing.slider_width = 220.0;
     style.spacing.interact_size.y = 22.0;
+    let mono = settings_mono_family();
     for text_style in [egui::TextStyle::Body, egui::TextStyle::Button, egui::TextStyle::Monospace] {
-        style
-            .text_styles
-            .insert(text_style, egui::FontId::new(TEXT_SIZE, egui::FontFamily::Name("settings-mono".into())));
+        style.text_styles.insert(text_style, egui::FontId::new(TEXT_SIZE, mono.clone()));
     }
-    style.text_styles.insert(
-        egui::TextStyle::Heading,
-        egui::FontId::new(TEXT_SIZE + 3.0, egui::FontFamily::Name("settings-bold".into())),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Small,
-        egui::FontId::new(TEXT_SIZE - 2.0, egui::FontFamily::Name("settings-mono".into())),
-    );
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::new(TEXT_SIZE + 3.0, settings_bold_family()));
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::new(TEXT_SIZE - 2.0, mono));
     let visuals = &mut style.visuals;
     visuals.widgets.inactive.bg_fill = palette.title_hover;
     visuals.widgets.inactive.weak_bg_fill = palette.title_hover;

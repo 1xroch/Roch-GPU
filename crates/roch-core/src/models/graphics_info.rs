@@ -250,6 +250,29 @@ fn parse_loose_date(raw: &str) -> Option<String> {
 
 /// Best-effort installed-driver metadata from Windows' display-class registry.
 pub mod windows_display_identity {
+    #[cfg(any(windows, test))]
+    pub(super) fn version_matches(vendor: &str, installed_version: &str, version: &str) -> bool {
+        if version.is_empty() {
+            return false;
+        }
+        if installed_version.to_lowercase().contains(&version.to_lowercase()) {
+            return true;
+        }
+        // NVIDIA WDDM registry versions encode the 5-digit release across the last two segments
+        // (e.g. "32.0.15.6094" for driver "560.94").
+        if vendor.eq_ignore_ascii_case("NVIDIA") {
+            let ver_token = version.split_whitespace().next().unwrap_or("");
+            let ver_digits: String = ver_token.chars().filter(char::is_ascii_digit).collect();
+            if ver_digits.len() >= 4 {
+                let inst_digits: String = installed_version.chars().filter(char::is_ascii_digit).collect();
+                if inst_digits.ends_with(&ver_digits) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     #[cfg(windows)]
     pub fn driver_date(vendor: &str, version: &str) -> String {
         use winreg::RegKey;
@@ -274,7 +297,7 @@ pub mod windows_display_identity {
                 vendor.eq_ignore_ascii_case("AMD")
                     && (contains(&provider, "AMD") || contains(&provider, "Advanced Micro Devices"))
             };
-            let version_match = !version.is_empty() && contains(&installed_version, version);
+            let version_match = version_matches(vendor, &installed_version, version);
             if !vendor_match {
                 continue;
             }
@@ -346,5 +369,13 @@ mod tests {
         assert_eq!(rows[0].value, "X");
         assert!(!rows[0].is_banded && rows[1].is_banded);
         assert_eq!(rows[1].value, "—");
+    }
+
+    #[test]
+    fn windows_driver_version_matches_nvidia_wddm_encoding() {
+        assert!(windows_display_identity::version_matches("NVIDIA", "32.0.15.6094", "560.94"));
+        assert!(!windows_display_identity::version_matches("NVIDIA", "32.0.15.6094", "561.09"));
+        assert!(windows_display_identity::version_matches("Intel", "32.0.101.6559", "32.0.101.6559"));
+        assert!(!windows_display_identity::version_matches("Intel", "31.0.101.6559", "32.0.101.6559"));
     }
 }

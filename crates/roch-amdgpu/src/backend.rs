@@ -50,6 +50,20 @@ const NEAR_THERMAL_LIMIT_C: f64 = 20.0;
 const NEAR_POWER_LIMIT: f64 = 0.75;
 const BYTES_PER_MIB: f64 = (1024 * 1024) as f64;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TempRole {
+    Edge,
+    Junction,
+    Memory,
+    Other,
+}
+
+struct TempSensor {
+    role: TempRole,
+    input: PathBuf,
+    crit: PathBuf,
+}
+
 /// One card, as found at start-up.
 struct Card {
     /// `.../cardN/device`.
@@ -64,6 +78,13 @@ struct Card {
     code_name: String,
     /// See [`identity::memory_clock_scale`].
     memory_scale: i32,
+    /// Lazily discovered while awake so sleeping cards are never touched.
+    temp_sensors: Option<Vec<TempSensor>>,
+    edge_input: Option<PathBuf>,
+    power_default_uw: Option<i64>,
+    vram_total_bytes: Option<i64>,
+    gtt_total_bytes: Option<i64>,
+    prefer_power_input: bool,
 }
 
 impl Card {
@@ -81,6 +102,80 @@ impl Card {
 
     fn hw_scaled(&self, name: &str, per_unit: f64) -> f64 {
         self.hw_i64(name).map_or(f64::NAN, |v| v as f64 / per_unit)
+    }
+
+    fn read_metrics(&self) -> Option<GpuMetrics> {
+        GpuMetrics::parse(&fs::read(self.attr("gpu_metrics")).ok()?)
+    }
+
+    fn ensure_temp_sensors(&mut self) -> &[TempSensor] {
+        if self.temp_sensors.is_none() {
+            let mut sensors = Vec::new();
+            let mut edge_input = None;
+            if let Some(hwmon) = &self.hwmon {
+                for i in 1..=8 {
+                    let Some(label) = read_text(&hwmon.join(format!("temp{i}_label"))) else { break };
+                    let input = hwmon.join(format!("temp{i}_input"));
+                    let crit = hwmon.join(format!("temp{i}_crit"));
+                    let role = match label.as_str() {
+                        "edge" => {
+                            if edge_input.is_none() {
+                                edge_input = Some(input.clone());
+                            }
+                            TempRole::Edge
+                        }
+                        "junction" => TempRole::Junction,
+                        "mem" => TempRole::Memory,
+                        _ => TempRole::Other,
+                    };
+                    sensors.push(TempSensor { role, input, crit });
+                }
+                if edge_input.is_none() {
+                    edge_input = Some(hwmon.join("temp1_input"));
+                }
+            }
+            self.edge_input = edge_input;
+            self.temp_sensors = Some(sensors);
+        }
+        self.temp_sensors.as_deref().unwrap_or(&[])
+    }
+
+    fn read_power_watts(&mut self) -> f64 {
+        let (primary, secondary) = if self.prefer_power_input {
+            ("power1_input", "power1_average")
+        } else {
+            ("power1_average", "power1_input")
+        };
+        let value = self.hw_scaled(primary, 1e6);
+        if value.is_finite() {
+            return value;
+        }
+        let alt = self.hw_scaled(secondary, 1e6);
+        if alt.is_finite() {
+            self.prefer_power_input = !self.prefer_power_input;
+        }
+        alt
+    }
+
+    fn power_default_uw(&mut self) -> Option<i64> {
+        if self.power_default_uw.is_none() {
+            self.power_default_uw = self.hw_i64("power1_cap_default").filter(|&v| v > 0);
+        }
+        self.power_default_uw
+    }
+
+    fn vram_total_bytes(&mut self) -> Option<i64> {
+        if self.vram_total_bytes.is_none() {
+            self.vram_total_bytes = read_i64(&self.attr("mem_info_vram_total")).filter(|&v| v > 0);
+        }
+        self.vram_total_bytes
+    }
+
+    fn gtt_total_bytes(&mut self) -> Option<i64> {
+        if self.gtt_total_bytes.is_none() {
+            self.gtt_total_bytes = read_i64(&self.attr("mem_info_gtt_total")).filter(|&v| v > 0);
+        }
+        self.gtt_total_bytes
     }
 }
 
@@ -165,7 +260,7 @@ fn power_window(min_uw: i64, max_uw: i64, default_uw: i64) -> Option<Range> {
 /// the rest), and inside its window.
 fn power_cap_uw(percent: i32, min_uw: i64, max_uw: i64, default_uw: i64) -> i64 {
     let watts = (default_uw as f64 * (100.0 + f64::from(percent)) / 100.0 / 1e6).round() as i64;
-    (watts * 1_000_000).clamp(min_uw, max_uw)
+    watts.saturating_mul(1_000_000).clamp(min_uw, max_uw.max(min_uw))
 }
 
 /// The reading if it is believable for its unit, otherwise NaN. A failed read is already NaN.
@@ -279,6 +374,12 @@ impl AmdgpuBackend {
             boot_vga: read_text(&dir.join("boot_vga")).as_deref() == Some("1"),
             memory_scale: identity::memory_clock_scale(&code_name),
             code_name,
+            temp_sensors: None,
+            edge_input: None,
+            power_default_uw: None,
+            vram_total_bytes: None,
+            gtt_total_bytes: None,
+            prefer_power_input: false,
         }
     }
 
@@ -335,27 +436,18 @@ impl AmdgpuBackend {
         self.writer.write(path, value).map_err(|e| sysfs::write_error(path, value, &e))
     }
 
-    /// The overdrive table, when this card has one and is awake to print it.
-    fn read_od(&self, gpu: usize) -> Option<OdTable> {
-        if !self.is_awake(gpu) {
-            return None;
-        }
-        Some(OdTable::parse(&read_text(&self.card(gpu).ok()?.attr(OD_FILE))?))
+    /// The overdrive table, for a card already confirmed awake.
+    fn read_od_awake(card: &Card) -> Option<OdTable> {
+        Some(OdTable::parse(&read_text(&card.attr(OD_FILE))?))
     }
 
-    fn read_fan_curve(&self, gpu: usize) -> Option<FanCurveTable> {
-        if !self.is_awake(gpu) {
-            return None;
-        }
-        Some(FanCurveTable::parse(&read_text(&self.card(gpu).ok()?.attr(FAN_CURVE_FILE))?))
+    fn read_fan_curve_awake(card: &Card) -> Option<FanCurveTable> {
+        Some(FanCurveTable::parse(&read_text(&card.attr(FAN_CURVE_FILE))?))
     }
 
-    /// The zero-RPM switch's state and whether it can move.
-    fn read_zero_rpm(&self, gpu: usize) -> Option<(bool, bool)> {
-        if !self.is_awake(gpu) {
-            return None;
-        }
-        let text = read_text(&self.card(gpu).ok()?.attr(ZERO_RPM_FILE))?;
+    /// The zero-RPM switch's state and whether it can move, for a card already confirmed awake.
+    fn read_zero_rpm_awake(card: &Card) -> Option<(bool, bool)> {
+        let text = read_text(&card.attr(ZERO_RPM_FILE))?;
         let (value, range) = od::parse_single(&text);
         Some((value? != 0, range.is_some()))
     }
@@ -374,19 +466,20 @@ impl AmdgpuBackend {
     /// RPM back on. Writing the current values again marks them edited, so they ride along. Only
     /// what differs from stock is staged: a curve the user set, and Zero RPM turned off.
     fn restage_fans(&mut self, gpu: usize, curve: bool, zero_rpm: bool) -> Result<()> {
-        if curve
-            && let Some(table) = self.read_fan_curve(gpu)
-            && table.mode() != FanTableMode::Auto
-            && table.is_writable()
-        {
-            let path = self.card(gpu)?.attr(FAN_CURVE_FILE);
+        let card = self.card(gpu)?;
+        let curve_table = curve
+            .then(|| Self::read_fan_curve_awake(card))
+            .flatten()
+            .filter(|t| t.mode() != FanTableMode::Auto && t.is_writable());
+        let needs_zero_rpm = zero_rpm && Self::read_zero_rpm_awake(card) == Some((false, true));
+        let (fan_curve_path, zero_rpm_path) = (card.attr(FAN_CURVE_FILE), card.attr(ZERO_RPM_FILE));
+        if let Some(table) = curve_table {
             for (i, &(t, s)) in table.points.iter().enumerate() {
-                self.write(&path, &format!("{i} {t} {s}\n"))?;
+                self.write(&fan_curve_path, &format!("{i} {t} {s}\n"))?;
             }
         }
-        if zero_rpm && self.read_zero_rpm(gpu) == Some((false, true)) {
-            let path = self.card(gpu)?.attr(ZERO_RPM_FILE);
-            self.write(&path, "0\n")?;
+        if needs_zero_rpm {
+            self.write(&zero_rpm_path, "0\n")?;
         }
         Ok(())
     }
@@ -396,31 +489,31 @@ impl AmdgpuBackend {
     /// edited. The driver skips a commit that changes nothing, so the switch goes on for one commit
     /// and off for the next, which the fans are too slow to notice.
     fn force_zero_rpm_off(&mut self, gpu: usize) -> Result<()> {
-        let rearm = self.write_zero_rpm(gpu, true);
-        self.write_zero_rpm(gpu, false)?;
-        rearm
+        self.write_zero_rpm(gpu, true)?;
+        self.write_zero_rpm(gpu, false)
     }
 
     /// Fans back to the firmware's automatic control. `keep_zero_rpm_off`: a Zero RPM the user turned
     /// off stays off (the fans' own Auto); Reset passes false and restores Zero RPM itself.
     fn fans_to_auto(&mut self, gpu: usize, keep_zero_rpm_off: bool) -> Result<()> {
-        match self.fan_control(gpu) {
+        let card = self.card(gpu)?;
+        match Self::fan_control_awake(card) {
             FanControl::Curve(table) if table.mode() == FanTableMode::Auto => Ok(()),
             FanControl::Curve(_) => {
                 // The driver commits a restore itself on current firmware; the second write is for the
                 // ones that wait to be told.
-                let path = self.card(gpu)?.attr(FAN_CURVE_FILE);
+                let path = card.attr(FAN_CURVE_FILE);
                 self.write(&path, "r\n")?;
                 self.write(&path, "c\n")?;
                 // The restore's own commit does not carry Zero RPM, so the firmware may have put it
                 // back on; what the user set stays set.
-                if keep_zero_rpm_off && self.read_zero_rpm(gpu) == Some((false, true)) {
+                if keep_zero_rpm_off && Self::read_zero_rpm_awake(self.card(gpu)?) == Some((false, true)) {
                     self.force_zero_rpm_off(gpu)?;
                 }
                 Ok(())
             }
             FanControl::Pwm => {
-                let Some(enable) = self.card(gpu)?.hw("pwm1_enable") else { return Ok(()) };
+                let Some(enable) = card.hw("pwm1_enable") else { return Ok(()) };
                 if read_i64(&enable) == Some(2) {
                     return Ok(());
                 }
@@ -431,23 +524,19 @@ impl AmdgpuBackend {
     }
 
     /// `ip_discovery` exists from Navi 1x on, so a card without it is an older one.
-    fn graphics_core_major(&self, gpu: usize) -> Option<u32> {
-        read_text(&self.card(gpu).ok()?.attr("ip_discovery/die/0/GC/0/major"))?.parse().ok()
+    fn graphics_core_major(card: &Card) -> Option<u32> {
+        read_text(&card.attr("ip_discovery/die/0/GC/0/major"))?.parse().ok()
     }
 
-    fn fan_control(&self, gpu: usize) -> FanControl {
-        if !self.is_awake(gpu) {
-            return FanControl::None;
-        }
-        if let Some(table) = self.read_fan_curve(gpu)
+    fn fan_control_awake(card: &Card) -> FanControl {
+        if let Some(table) = Self::read_fan_curve_awake(card)
             && table.is_writable()
         {
             return FanControl::Curve(table);
         }
-        if self.graphics_core_major(gpu).is_some_and(|major| major >= FIRMWARE_FANS_FROM_GC) {
+        if Self::graphics_core_major(card).is_some_and(|major| major >= FIRMWARE_FANS_FROM_GC) {
             return FanControl::None;
         }
-        let Ok(card) = self.card(gpu) else { return FanControl::None };
         // hwmon strips the write bit from a fan it cannot manage.
         let manageable = |name: &str| {
             card.hw(name)
@@ -457,19 +546,21 @@ impl AmdgpuBackend {
         if manageable("pwm1") && manageable("pwm1_enable") { FanControl::Pwm } else { FanControl::None }
     }
 
-    /// The window and default for the power cap, in microwatts.
-    fn power_limits(&self, gpu: usize) -> Option<(i64, i64, i64)> {
-        if !self.is_awake(gpu) {
+    /// The window and default for the power cap, in microwatts, for an awake card.
+    fn power_limits_awake(card: &Card) -> Option<(i64, i64, i64)> {
+        let min = card.hw_i64("power1_cap_min")?;
+        let max = card.hw_i64("power1_cap_max")?;
+        let default = card.hw_i64("power1_cap_default")?;
+        if min > max || default <= 0 {
             return None;
         }
-        let card = self.card(gpu).ok()?;
-        Some((card.hw_i64("power1_cap_min")?, card.hw_i64("power1_cap_max")?, card.hw_i64("power1_cap_default")?))
+        Some((min, max, default))
     }
 
-    fn stock_path(&self, pci: &str) -> Option<PathBuf> {
+    fn stock_path(stock_dir: Option<&Path>, pci: &str) -> Option<PathBuf> {
         let boot = read_text(Path::new("/proc/sys/kernel/random/boot_id"))?;
         let boot: String = boot.chars().filter(char::is_ascii_hexdigit).take(16).collect();
-        Some(self.stock_dir.as_ref()?.join(format!("roch-gpu-stock-{pci}-{boot}")))
+        Some(stock_dir?.join(format!("roch-gpu-stock-{pci}-{boot}")))
     }
 
     /// See [`OdStock`]. `od` is this card's table as it reads now, which is the record if none exists.
@@ -478,12 +569,15 @@ impl AmdgpuBackend {
     /// this table has came from one of those, and does not stand: a stock of 0 would take the floor off
     /// the memory clock for the rest of the boot.
     fn od_stock(&mut self, gpu: usize, od: &OdTable) -> OdStock {
-        let complete =
-            |s: &OdStock| (od.mclk_max.is_none() || s.mclk_max > 0) && (od.sclk_max.is_none() || s.sclk_max > 0);
+        let complete = |s: &OdStock| {
+            (od.mclk_max.is_none() || s.mclk_max > 0)
+                && (od.sclk_max.is_none() || s.sclk_max > 0)
+                && (od.sclk_min.is_none() || s.sclk_min > 0)
+        };
         if let Some(stock) = self.stock.get(&gpu).filter(|s| complete(s)) {
             return *stock;
         }
-        let path = self.card(gpu).ok().and_then(|c| self.stock_path(&c.pci.clone()));
+        let path = self.cards.get(gpu).and_then(|c| Self::stock_path(self.stock_dir.as_deref(), &c.pci));
         let saved = path.as_ref().and_then(|p| read_text(p)).and_then(|text| {
             let mut values = text.split_whitespace().map(|v| v.parse::<i32>().ok());
             Some(OdStock { sclk_min: values.next()??, sclk_max: values.next()??, mclk_max: values.next()?? })
@@ -495,7 +589,9 @@ impl AmdgpuBackend {
                 sclk_max: od.sclk_max.unwrap_or(0),
                 mclk_max: od.mclk_max.unwrap_or(0),
             };
-            if let Some(p) = path.as_ref().filter(|_| od.mclk_max.is_some() || od.sclk_max.is_some()) {
+            if let Some(p) =
+                path.as_ref().filter(|_| od.mclk_max.is_some() || od.sclk_max.is_some() || od.sclk_min.is_some())
+            {
                 // Best effort: without it the record lasts as long as this process.
                 let _ = fs::write(p, format!("{} {} {}\n", stock.sclk_min, stock.sclk_max, stock.mclk_max));
             }
@@ -542,10 +638,6 @@ impl AmdgpuBackend {
         self.write(&path, "c\n")
     }
 
-    fn read_metrics(&self, card: &Card) -> Option<GpuMetrics> {
-        GpuMetrics::parse(&fs::read(card.attr("gpu_metrics")).ok()?)
-    }
-
     fn describe_diagnostics(&self, gpu: usize, sb: &mut String) -> Result<()> {
         let card = self.card(gpu)?;
         let device = self.devices.get(gpu).cloned().unwrap_or_default();
@@ -565,7 +657,7 @@ impl AmdgpuBackend {
             sb.push_str("\nThe card is asleep, so nothing else was read from it.\n");
             return Ok(());
         }
-        let _ = writeln!(sb, "Graphics core: {:?}", self.graphics_core_major(gpu));
+        let _ = writeln!(sb, "Graphics core: {:?}", Self::graphics_core_major(card));
         let _ = writeln!(sb, "Performance level: {}", status(PERFORMANCE_LEVEL_FILE));
         for file in [OD_FILE, FAN_CURVE_FILE, ZERO_RPM_FILE] {
             let _ = writeln!(sb, "\n--- {file} ---");
@@ -588,7 +680,7 @@ impl AmdgpuBackend {
                 }
             }
         }
-        let _ = writeln!(sb, "\n--- gpu_metrics ---\n{:?}", self.read_metrics(card));
+        let _ = writeln!(sb, "\n--- gpu_metrics ---\n{:?}", card.read_metrics());
         Ok(())
     }
 }
@@ -657,7 +749,7 @@ impl GpuBackend for AmdgpuBackend {
             return base;
         }
         // The link attributes read PCI config space, which waits for a sleeping card.
-        let metrics = self.read_metrics(card).unwrap_or_default();
+        let metrics = card.read_metrics().unwrap_or_default();
         let (generation, lanes) = pcie_link(&card.dir);
         GpuGraphicsInfo {
             memory_vendor: read_text(&card.attr("mem_info_vram_vendor")).map(|v| capitalized(&v)).unwrap_or_default(),
@@ -701,7 +793,7 @@ impl GpuBackend for AmdgpuBackend {
             return Ok(c);
         }
 
-        if let Some(od) = self.read_od(gpu) {
+        if let Some(od) = Self::read_od_awake(self.card(gpu)?) {
             let stock = self.od_stock(gpu, &od);
             if od.core_is_absolute()
                 && let Some(range) = od.sclk_range
@@ -743,16 +835,17 @@ impl GpuBackend for AmdgpuBackend {
             }
         }
 
-        if let Some((min, max, default)) = self.power_limits(gpu)
+        let card = self.card(gpu)?;
+        if let Some((min, max, default)) = Self::power_limits_awake(card)
             && let Some(window) = power_window(min, max, default)
-            && self.card(gpu)?.hw("power1_cap").is_some_and(|p| p.exists())
+            && card.hw("power1_cap").is_some_and(|p| p.exists())
         {
             c.can_set_power_limit = true;
             c.power_limit_min_percent = window.min;
             c.power_limit_max_percent = window.max;
         }
 
-        match self.fan_control(gpu) {
+        match Self::fan_control_awake(card) {
             FanControl::Curve(table) => {
                 c.can_set_fan_speed = true;
                 c.can_read_hardware_fan_curve = true;
@@ -772,7 +865,7 @@ impl GpuBackend for AmdgpuBackend {
             }
             FanControl::None => {}
         }
-        if let Some((_, movable)) = self.read_zero_rpm(gpu) {
+        if let Some((_, movable)) = Self::read_zero_rpm_awake(card) {
             c.can_set_zero_rpm = movable;
         }
         Ok(c)
@@ -801,51 +894,50 @@ impl GpuBackend for AmdgpuBackend {
         if !self.is_awake(gpu) {
             return Ok(asleep);
         }
-        let card = self.card(gpu)?;
+        let card = &mut self.cards[gpu];
 
         let (mut edge, mut junction, mut memory, mut junction_limit) = (nan, nan, nan, nan);
         // No limit readable means no way to judge, and then the firmware's word stands.
-        let (mut near_a_limit, mut limits_known) = (false, false);
-        for i in 1..=8 {
-            let Some(label) = card.hw(&format!("temp{i}_label")).and_then(|p| read_text(&p)) else { break };
-            let value = card.hw_scaled(&format!("temp{i}_input"), 1000.0);
-            let limit = card.hw_scaled(&format!("temp{i}_crit"), 1000.0);
-            limits_known |= limit.is_finite();
-            near_a_limit |= value >= limit - NEAR_THERMAL_LIMIT_C;
-            match label.as_str() {
-                "edge" => edge = value,
-                "junction" => {
+        let (mut near_a_limit, mut limits_known, mut saw_edge) = (false, false, false);
+        for s in card.ensure_temp_sensors() {
+            let value = read_i64(&s.input).map_or(nan, |v| v as f64 / 1000.0);
+            let limit = read_i64(&s.crit).map_or(nan, |v| v as f64 / 1000.0);
+            let has_limit = value.is_finite() && limit.is_finite();
+            limits_known |= has_limit;
+            near_a_limit |= has_limit && value >= limit - NEAR_THERMAL_LIMIT_C;
+            match s.role {
+                TempRole::Edge => {
+                    saw_edge = true;
+                    edge = value;
+                }
+                TempRole::Junction => {
                     junction = value;
                     junction_limit = limit;
                 }
-                "mem" => memory = value,
-                _ => {}
+                TempRole::Memory => memory = value,
+                TempRole::Other => {}
             }
         }
-        if edge.is_nan() {
-            edge = card.hw_scaled("temp1_input", 1000.0);
+        if !saw_edge && let Some(path) = card.edge_input.as_ref() {
+            edge = read_i64(path).map_or(nan, |v| v as f64 / 1000.0);
         }
         let junction = believable(junction, "°C");
         let junction_limit = believable(junction_limit, "°C");
 
-        let watts = {
-            let average = card.hw_scaled("power1_average", 1e6);
-            if average.is_nan() { card.hw_scaled("power1_input", 1e6) } else { average }
-        };
+        let watts = card.read_power_watts();
         let cap_watts = card.hw_scaled("power1_cap", 1e6);
-        let default_watts = card.hw_scaled("power1_cap_default", 1e6);
+        let default_watts = card.power_default_uw().map_or(nan, |v| v as f64 / 1e6);
         let duty = card.hw_scaled("pwm1", 255.0 / 100.0);
         let rpm = card.hw_scaled("fan1_input", 1.0);
-        let dpm_clock = |file: &str| read_text(&card.attr(file)).and_then(|t| od::current_level_mhz(&t));
         let vram_used = read_i64(&card.attr("mem_info_vram_used"));
         let gtt_used = read_i64(&card.attr("mem_info_gtt_used"));
-        let memory_usage = |used: Option<i64>, total: &str| {
-            let capacity = read_i64(&card.attr(total)).filter(|&bytes| bytes > 0)?;
-            Some(100.0 * used? as f64 / capacity as f64)
-        };
+        let vram_usage = vram_used.zip(card.vram_total_bytes()).map(|(used, cap)| 100.0 * used as f64 / cap as f64);
+        let gtt_usage = gtt_used.zip(card.gtt_total_bytes()).map(|(used, cap)| 100.0 * used as f64 / cap as f64);
+        let dpm_clock = |file: &str| read_text(&card.attr(file)).and_then(|t| od::current_level_mhz(&t));
 
-        let metrics = self.read_metrics(card);
-        let m = metrics.clone().unwrap_or_default();
+        let metrics = card.read_metrics();
+        let has_metrics = metrics.is_some();
+        let m = metrics.unwrap_or_default();
         let mut extra = Vec::new();
         let mut sensor = |key: &str, name: &str, unit: &str, value: Option<f64>| {
             if let Some(v) = value.map(|v| believable(v, unit)).filter(|v| v.is_finite()) {
@@ -873,8 +965,8 @@ impl GpuBackend for AmdgpuBackend {
         sensor("pcie_gen", "PCIe link generation", "gen", m.pcie_generation().map(f64::from));
         sensor("pcie_width", "PCIe link width", "lanes", from(m.pcie_link_width));
         sensor("gtt", "Shared GPU memory used", "MB", gtt_used.map(|b| b as f64 / BYTES_PER_MIB));
-        sensor("vram_usage", "Dedicated VRAM occupancy", "%", memory_usage(vram_used, "mem_info_vram_total"));
-        sensor("gtt_usage", "Shared GPU memory occupancy", "%", memory_usage(gtt_used, "mem_info_gtt_total"));
+        sensor("vram_usage", "Dedicated VRAM occupancy", "%", vram_usage);
+        sensor("gtt_usage", "Shared GPU memory occupancy", "%", gtt_usage);
 
         Ok(GpuTelemetry {
             core_clock_mhz: believable(card.hw_scaled("freq1_input", 1e6), "MHz"),
@@ -900,12 +992,12 @@ impl GpuBackend for AmdgpuBackend {
             fan_percents: vec![believable(duty, "%")],
             fan_rpms: vec![believable(rpm, "RPM")],
             supplemental_sensors: extra,
-            limit_reason: m.throttle.filter(|_| metrics.is_some()).map_or_else(
+            limit_reason: m.throttle.filter(|_| has_metrics).map_or_else(
                 || "Unavailable".into(),
                 |status| {
                     // No limit to compare against means no way to judge: the firmware's word stands.
                     let near_temperature = near_a_limit || !limits_known;
-                    let cap_known = cap_watts > 0.0;
+                    let cap_known = cap_watts > 0.0 && watts.is_finite();
                     let near_power = !cap_known || watts >= cap_watts * NEAR_POWER_LIMIT;
                     gpu_metrics::throttle_text(gpu_metrics::plausible_limits(status, near_temperature, near_power))
                 },
@@ -917,36 +1009,39 @@ impl GpuBackend for AmdgpuBackend {
     /// Never fails, as on Windows: a tick that exists to step a fan curve gets an empty sample. Its
     /// temperature is NaN, which the curve skips, because 0 °C would drop the fan to its lowest duty.
     fn read_temperature_only(&mut self, gpu: usize) -> Result<GpuTelemetry> {
-        let edge = if self.is_awake(gpu) {
-            self.card(gpu).ok().and_then(|c| c.hw_i64("temp1_input")).map(|v| v as f64 / 1000.0)
+        let edge = if self.is_awake(gpu)
+            && let Some(card) = self.cards.get_mut(gpu)
+        {
+            card.ensure_temp_sensors();
+            card.edge_input.as_ref().and_then(|p| read_i64(p)).map_or(f64::NAN, |v| believable(v as f64 / 1000.0, "°C"))
         } else {
-            None
+            f64::NAN
         };
-        Ok(GpuTelemetry { temperature_c: edge.unwrap_or(f64::NAN), ..GpuTelemetry::default() })
+        Ok(GpuTelemetry { temperature_c: edge, ..GpuTelemetry::default() })
     }
 
     fn read_tuning_state(&mut self, gpu: usize) -> Result<GpuTuningState> {
-        let card = self.card(gpu)?;
+        self.card(gpu)?;
         let mut state = GpuTuningState { power_limit_percent: 0, temp_limit_c: 0, ..GpuTuningState::default() };
         if !self.is_awake(gpu) {
             return Ok(state);
         }
+        let card = self.card(gpu)?;
         if let Some(cap) = card.hw_i64("power1_cap")
-            && let Some((_, _, default)) = self.power_limits(gpu)
-            && default > 0
+            && let Some((_, _, default)) = Self::power_limits_awake(card)
         {
             state.power_limit_percent = ((cap - default) as f64 / default as f64 * 100.0).round() as i32;
         }
-        if let Some(od) = self.read_od(gpu) {
+        if let Some(od) = Self::read_od_awake(card) {
             state.core_offset_mhz = od.sclk_max.or(od.sclk_offset).unwrap_or(0);
             state.core_min_clock_mhz = od.sclk_min.unwrap_or(0);
             state.memory_offset_mhz = od.mclk_max.unwrap_or(0) * card.memory_scale;
             state.voltage_offset_mv = od.voltage_offset.unwrap_or(0);
         }
-        if let Some((zero_rpm, _)) = self.read_zero_rpm(gpu) {
+        if let Some((zero_rpm, _)) = Self::read_zero_rpm_awake(card) {
             state.zero_rpm = zero_rpm;
         }
-        match self.fan_control(gpu) {
+        match Self::fan_control_awake(card) {
             FanControl::Curve(table) => match table.mode() {
                 FanTableMode::Auto => state.detected_fan_mode = Some(FanMode::Auto),
                 FanTableMode::Fixed(percent) => {
@@ -961,10 +1056,9 @@ impl GpuBackend for AmdgpuBackend {
                 }
             },
             FanControl::Pwm => {
-                let card = self.card(gpu)?;
                 state.fan_manual = card.hw_i64("pwm1_enable") == Some(1);
                 if state.fan_manual {
-                    state.fan_percent = (card.hw_scaled("pwm1", 255.0 / 100.0)).round() as i32;
+                    state.fan_percent = card.hw_scaled("pwm1", 255.0 / 100.0).round() as i32;
                 }
             }
             FanControl::None => {}
@@ -975,7 +1069,9 @@ impl GpuBackend for AmdgpuBackend {
     /// The maximum core clock on RDNA 2 and 3, an offset on RDNA 4: whichever the card prints.
     fn set_core_offset(&mut self, gpu: usize, mhz: i32) -> Result<()> {
         self.require_awake(gpu)?;
-        let Some(od) = self.read_od(gpu) else { bail!("This card does not expose a core clock control.") };
+        let Some(od) = Self::read_od_awake(self.card(gpu)?) else {
+            bail!("This card does not expose a core clock control.");
+        };
         // A value already on the card is not written. An Apply covers every control, and only what
         // changed should reach the firmware.
         if od.core_is_absolute()
@@ -995,7 +1091,7 @@ impl GpuBackend for AmdgpuBackend {
 
     fn set_core_min_clock(&mut self, gpu: usize, mhz: i32) -> Result<()> {
         self.require_awake(gpu)?;
-        let od = self.read_od(gpu).unwrap_or_default();
+        let od = Self::read_od_awake(self.card(gpu)?).unwrap_or_default();
         let (true, Some(range)) = (od.can_set_core_min(), od.sclk_range) else {
             bail!("This card does not expose a minimum core clock.");
         };
@@ -1019,7 +1115,7 @@ impl GpuBackend for AmdgpuBackend {
     /// the Windows build sends it on every Apply. That has not been tried on a busy card.
     fn set_memory_offset(&mut self, gpu: usize, mhz: i32) -> Result<()> {
         self.require_awake(gpu)?;
-        let od = self.read_od(gpu).unwrap_or_default();
+        let od = Self::read_od_awake(self.card(gpu)?).unwrap_or_default();
         let (true, Some(range)) = (od.can_set_memory(), od.mclk_range) else {
             bail!("This card does not expose a memory clock control.");
         };
@@ -1031,10 +1127,11 @@ impl GpuBackend for AmdgpuBackend {
 
     fn set_power_limit(&mut self, gpu: usize, percent: i32) -> Result<()> {
         self.require_awake(gpu)?;
-        let Some((min, max, default)) = self.power_limits(gpu) else {
+        let card = self.card(gpu)?;
+        let Some((min, max, default)) = Self::power_limits_awake(card) else {
             bail!("This card does not expose a power limit.");
         };
-        let Some(path) = self.card(gpu)?.hw("power1_cap") else {
+        let Some(path) = card.hw("power1_cap") else {
             bail!("This card does not expose a power limit.");
         };
         let target = power_cap_uw(percent, min, max, default);
@@ -1057,7 +1154,8 @@ impl GpuBackend for AmdgpuBackend {
     }
 
     fn set_voltage_curve_offset(&mut self, gpu: usize, offset_mv: i32, _extra_clock_mhz: i32) -> Result<()> {
-        let od = self.read_od(gpu).unwrap_or_default();
+        self.require_awake(gpu)?;
+        let od = Self::read_od_awake(self.card(gpu)?).unwrap_or_default();
         let (true, Some(range)) = (od.can_set_voltage_offset(), od.voltage_offset_range) else {
             if offset_mv == 0 {
                 return Ok(());
@@ -1073,7 +1171,7 @@ impl GpuBackend for AmdgpuBackend {
 
     fn set_zero_rpm(&mut self, gpu: usize, enabled: bool) -> Result<()> {
         self.require_awake(gpu)?;
-        let Some((on, true)) = self.read_zero_rpm(gpu) else {
+        let Some((on, true)) = Self::read_zero_rpm_awake(self.card(gpu)?) else {
             bail!("This card does not expose zero RPM control.");
         };
         // Off is always sent: reading off does not mean the firmware has it off (see
@@ -1086,7 +1184,7 @@ impl GpuBackend for AmdgpuBackend {
         } else {
             self.force_zero_rpm_off(gpu)?;
         }
-        if self.read_zero_rpm(gpu).map(|(on, _)| on) != Some(enabled) {
+        if Self::read_zero_rpm_awake(self.card(gpu)?).map(|(on, _)| on) != Some(enabled) {
             bail!("The driver did not confirm the Zero RPM setting.");
         }
         Ok(())
@@ -1097,14 +1195,14 @@ impl GpuBackend for AmdgpuBackend {
     /// whatever the curve says.
     fn set_fan_speed(&mut self, gpu: usize, _fan_index: i32, percent: i32) -> Result<()> {
         self.require_awake(gpu)?;
-        match self.fan_control(gpu) {
+        let card = self.card(gpu)?;
+        match Self::fan_control_awake(card) {
             FanControl::Curve(table) => {
                 let Some(speed) = table.speed_range else { bail!("This card does not allow changing its fan curve.") };
                 let duty = f64::from(speed.clamp(percent));
                 self.write_fan_curve(gpu, &table, |_| duty)
             }
             FanControl::Pwm => {
-                let card = self.card(gpu)?;
                 let (Some(enable), Some(pwm)) = (card.hw("pwm1_enable"), card.hw("pwm1")) else {
                     bail!("This card does not expose fan control.");
                 };
@@ -1120,7 +1218,7 @@ impl GpuBackend for AmdgpuBackend {
     /// Five points for the firmware to run, which keep working after this process exits.
     fn set_fan_curve(&mut self, gpu: usize, curve: &FanCurve) -> Result<()> {
         self.require_awake(gpu)?;
-        let FanControl::Curve(table) = self.fan_control(gpu) else {
+        let FanControl::Curve(table) = Self::fan_control_awake(self.card(gpu)?) else {
             bail!("This card has no hardware fan curve.");
         };
         self.write_fan_curve(gpu, &table, |t| curve.evaluate(t))
@@ -1137,12 +1235,13 @@ impl GpuBackend for AmdgpuBackend {
         let card = self.card(gpu)?;
         let (od_path, level_path, cap_path, zero_rpm_path) =
             (card.attr(OD_FILE), card.attr(PERFORMANCE_LEVEL_FILE), card.hw("power1_cap"), card.attr(ZERO_RPM_FILE));
+        let power_limits = Self::power_limits_awake(card);
         if od_path.exists()
             && let Err(e) = self.write(&od_path, "r\n").and_then(|()| self.write(&od_path, "c\n"))
         {
             errors.push(e.message);
         }
-        if let (Some(path), Some((_, _, default))) = (cap_path, self.power_limits(gpu))
+        if let (Some(path), Some((_, _, default))) = (cap_path, power_limits)
             && read_i64(&path) != Some(default)
             && let Err(e) = self.write(&path, &format!("{default}\n"))
         {
@@ -1154,7 +1253,7 @@ impl GpuBackend for AmdgpuBackend {
         if let Err(e) = self.fans_to_auto(gpu, false) {
             errors.push(e.message);
         }
-        if self.read_zero_rpm(gpu).is_some_and(|(_, movable)| movable)
+        if Self::read_zero_rpm_awake(self.card(gpu)?).is_some_and(|(_, movable)| movable)
             && let Err(e) = self.write(&zero_rpm_path, "r\n").and_then(|()| self.write(&zero_rpm_path, "c\n"))
         {
             errors.push(e.message);
@@ -1219,11 +1318,26 @@ impl GpuBackend for AmdgpuBackend {
                 sysfs::setup_command(" --overdrive")
             ));
         }
-        let writable = [card.hw("power1_cap"), Some(card.attr(OD_FILE))]
-            .into_iter()
-            .flatten()
-            .filter(|p| p.exists())
-            .collect::<Vec<_>>();
+        let mut writable: Vec<PathBuf> =
+            [card.hw("power1_cap"), Some(card.attr(OD_FILE))].into_iter().flatten().filter(|p| p.exists()).collect();
+        match Self::fan_control_awake(card) {
+            FanControl::Curve(_) => {
+                let p = card.attr(FAN_CURVE_FILE);
+                if p.exists() {
+                    writable.push(p);
+                }
+            }
+            FanControl::Pwm => {
+                writable.extend([card.hw("pwm1"), card.hw("pwm1_enable")].into_iter().flatten().filter(|p| p.exists()));
+            }
+            FanControl::None => {}
+        }
+        if Self::read_zero_rpm_awake(card).is_some_and(|(_, movable)| movable) {
+            let p = card.attr(ZERO_RPM_FILE);
+            if p.exists() {
+                writable.push(p);
+            }
+        }
         if !writable.is_empty() && !writable.iter().all(|p| sysfs::can_write(p)) {
             notes.push(format!("Reading works, but a change will be refused. {}", sysfs::permission_hint()));
         }

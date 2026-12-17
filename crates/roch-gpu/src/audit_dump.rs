@@ -405,7 +405,7 @@ fn view_model(o: &mut Out, vm: &MainViewModel) {
     put("selected_profile", vm.selected_profile().map(str::to_string).norm());
     put("profile_name_input", vm.profile_name_input.clone());
     put("startup_profile", vm.startup_profile().map(str::to_string).norm());
-    put("title_text", title_text());
+    put("title_text", title_text().to_string());
     put("editor_curve", vm.editor_curve().norm());
     put("memory_timing_options", vm.memory_timing_options().to_vec().norm());
     put("profiles", vm.profiles().to_vec().norm());

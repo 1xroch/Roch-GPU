@@ -39,6 +39,8 @@ impl Options {
             }
         };
         let mut value = Self { mode, mock: false, apply: false, adapter: None, offset: 200, feature: 0, out: None };
+        let mut offset_set = false;
+        let mut feature_set = false;
         let mut args = args[1..].iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -56,7 +58,8 @@ impl Options {
                         .next()
                         .ok_or("--offset needs MHz")?
                         .parse()
-                        .map_err(|e: std::num::ParseIntError| e.to_string())?
+                        .map_err(|e: std::num::ParseIntError| e.to_string())?;
+                    offset_set = true;
                 }
                 "--feature" => {
                     let n = args
@@ -68,6 +71,7 @@ impl Options {
                         return Err("OD8 feature index must be below 75".into());
                     }
                     value.feature = n;
+                    feature_set = true;
                 }
                 "--out" => value.out = Some(args.next().ok_or("--out needs a filename")?.into()),
                 _ => return Err(format!("Unknown AMD option: {arg}")),
@@ -76,7 +80,7 @@ impl Options {
         if value.mode == Mode::WriteCheck && !value.mock && !value.apply {
             return Err("Real write-check requires --apply. Use --mock to test without hardware.".into());
         }
-        if value.mode != Mode::WriteCheck && (value.apply || value.offset != 200 || value.feature != 0) {
+        if value.mode != Mode::WriteCheck && (value.apply || offset_set || feature_set) {
             return Err("--apply, --offset and --feature are only for write-check".into());
         }
         Ok(value)
@@ -211,10 +215,11 @@ impl<D: Driver> Restore<'_, D> {
                 .filter(|(id, value)| values.get(*id) != Some(*value))
                 .map(|(id, value)| (id, *value))
                 .collect(),
-            Err(_) => self.touched.iter().map(|id| (*id, self.baseline[*id])).collect(),
+            Err(_) => self.touched.iter().filter_map(|id| self.baseline.get(*id).map(|v| (*id, *v))).collect(),
         };
         if !pairs.is_empty() {
-            self.driver.write(self.adapter, &pairs, 75)?;
+            let count = if pairs.iter().any(|(id, _)| *id >= 75) { 77 } else { 75 };
+            self.driver.write(self.adapter, &pairs, count)?;
         }
         let after = self.driver.current(self.adapter)?;
         if after != self.baseline {
@@ -245,7 +250,7 @@ fn write_check(driver: &mut impl Driver, adapter: i32, offset: i32, feature: usi
         return Err("Requested value is outside the driver's adjustable range".into());
     }
     let baseline = driver.current(adapter)?;
-    if baseline.len() <= 37 {
+    if baseline.len() <= feature.max(37) {
         return Err("Incomplete OD8 snapshot; refusing to write".into());
     }
     // The four shapes exist because the core-clock write is the one the original C# build had to

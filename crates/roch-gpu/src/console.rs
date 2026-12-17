@@ -64,11 +64,14 @@ mod imp {
     pub fn attach_to_output() -> Option<u32> {
         // SAFETY: plain Win32 calls with valid arguments; handles are only compared or installed.
         unsafe {
-            // Decide on the handle itself: a GUI-subsystem process launched from a prompt inherits
-            // no standard output at all (null), while under `> file.txt` it gets a real handle.
-            let current = GetStdHandle(STD_OUTPUT_HANDLE);
-            let inherited = !current.is_null() && current != INVALID_HANDLE_VALUE;
-            if inherited || AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            // Decide per handle: a GUI-subsystem process launched from a prompt inherits neither
+            // handle (null), while `> file.txt` or `2> err.txt` hands us a real handle for only
+            // that stream. Preserving any inherited handle avoids clobbering redirections.
+            let out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let err = GetStdHandle(STD_ERROR_HANDLE);
+            let has_out = !out.is_null() && out != INVALID_HANDLE_VALUE;
+            let has_err = !err.is_null() && err != INVALID_HANDLE_VALUE;
+            if (has_out && has_err) || AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
                 return None;
             }
 
@@ -92,8 +95,12 @@ mod imp {
                 std::ptr::null_mut(),
             );
             if h != INVALID_HANDLE_VALUE {
-                SetStdHandle(STD_OUTPUT_HANDLE, h);
-                SetStdHandle(STD_ERROR_HANDLE, h);
+                if !has_out {
+                    SetStdHandle(STD_OUTPUT_HANDLE, h);
+                }
+                if !has_err {
+                    SetStdHandle(STD_ERROR_HANDLE, h);
+                }
             }
             if previous != 0 { Some(previous) } else { None }
         }
@@ -174,14 +181,22 @@ mod imp {
             let mut byte = 0u8;
             // SAFETY: reads at most one byte into a live local.
             let read = if piped { unsafe { libc::read(fds[0], (&raw mut byte).cast(), 1) } } else { -1 };
-            if read < 0 {
+            if read < 0 && !super::ctrl_c_pressed() {
                 std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        if piped {
+            WAKE_FD.store(-1, Ordering::SeqCst);
+            // SAFETY: both descriptors were returned by pipe2 above and are closed once.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
             }
         }
     }
 
     pub fn install_ctrl_c_handler() {
-        let handler = handler as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        let handler = handler as *const () as libc::sighandler_t;
         // SAFETY: `handler` is a static function that only touches an atomic.
         unsafe {
             libc::signal(libc::SIGINT, handler);

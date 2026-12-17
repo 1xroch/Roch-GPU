@@ -368,11 +368,14 @@ impl GpuCapabilities {
     /// The lockable memory clock nearest `mhz` (the lower on a tie); `mhz` itself when the card
     /// lists none.
     pub fn nearest_memory_lock_mhz(&self, mhz: i32) -> i32 {
-        self.memory_lock_clocks_mhz.iter().copied().min_by_key(|&c| ((c - mhz).abs(), c)).unwrap_or(mhz)
+        self.memory_lock_clocks_mhz.iter().copied().min_by_key(|&c| (c.abs_diff(mhz), c)).unwrap_or(mhz)
     }
 
     /// The lockable memory clock one step from `mhz` in `dir`'s direction, stopping at the ends.
     pub fn step_memory_lock_mhz(&self, mhz: i32, dir: i32) -> i32 {
+        if dir == 0 {
+            return self.nearest_memory_lock_mhz(mhz);
+        }
         let list = &self.memory_lock_clocks_mhz;
         let next = if dir > 0 {
             list.iter().copied().find(|&c| c > mhz)

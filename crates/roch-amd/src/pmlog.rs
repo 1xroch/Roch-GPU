@@ -124,7 +124,14 @@ impl PmLogStream {
 
     /// Whether the driver has written anything yet.
     pub fn has_sample(&self) -> bool {
-        self.read_values().is_some_and(|values| values[0][0] != 0)
+        if self.address == 0 {
+            return false;
+        }
+        let data = self.address as *const PmLogData;
+        // SAFETY: the driver owns this block for the lifetime of the stream; checking only slot 0
+        // avoids copying 2 KB on every 25 ms poll during startup.
+        let first = unsafe { std::ptr::read_volatile(&raw const (*data).values[0]) };
+        first[0] != 0
     }
 
     /// Block until the driver's first sample lands, or [`FIRST_SAMPLE_TIMEOUT`] passes.
@@ -141,7 +148,8 @@ impl PmLogStream {
         }
     }
 
-    /// A copy of the driver's sample array, or `None` when there is no block to read.
+    /// A copy of the driver's sample array up to its zero-ID terminator, or `None` when there is
+    /// no block to read.
     fn read_values(&self) -> Option<[[u32; 2]; 256]> {
         if self.address == 0 {
             return None;
@@ -152,7 +160,11 @@ impl PmLogStream {
             // SAFETY: the driver owns this block and keeps it alive until the stream is stopped,
             // which only `Drop` does. Volatile because the driver rewrites it from its own thread
             // while we read, and a raw pointer throughout because the block is never a reference.
-            *slot = unsafe { std::ptr::read_volatile(&raw const (*data).values[index]) };
+            let entry = unsafe { std::ptr::read_volatile(&raw const (*data).values[index]) };
+            *slot = entry;
+            if entry[0] == 0 {
+                break;
+            }
         }
         Some(values)
     }

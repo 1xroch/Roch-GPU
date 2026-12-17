@@ -33,15 +33,60 @@ mod imp {
         run(&["/Query", "/TN", TASK_NAME]).0 == 0
     }
 
+    /// Quote one argument under Windows `CommandLineToArgvW` rules.
+    fn quote_windows_arg(arg: &str) -> String {
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..backslashes * 2 + 1 {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(c);
+                }
+            }
+        }
+        for _ in 0..backslashes * 2 {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    pub(super) fn build_task_command(exe_path: &str, profile_name: &str) -> Result<String> {
+        if exe_path.trim().is_empty() || profile_name.trim().is_empty() {
+            return Err(GpuError::new("Startup task path and profile name cannot be empty."));
+        }
+        if exe_path.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+            || profile_name.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+        {
+            return Err(GpuError::new("Startup task path and profile name cannot contain control characters."));
+        }
+        Ok(format!("{} --apply-profile {} --minimized", quote_windows_arg(exe_path), quote_windows_arg(profile_name)))
+    }
+
     /// Create or replace the task. `exe_path` must be the full path to the executable.
     pub fn register(exe_path: &str, profile_name: &str) -> Result<()> {
+        // Validate and format before removing any existing task so invalid inputs never leave the
+        // user without their previous startup entry.
+        let tr = build_task_command(exe_path, profile_name)?;
         // Delete first rather than leaning on /Create /F: Windows keeps the name a task was first
         // created with, so an old spelling would survive every rewrite.
         if exists() {
             run(&["/Delete", "/F", "/TN", TASK_NAME]);
         }
         // /RL HIGHEST = run elevated; /SC ONLOGON; /DELAY gives the driver a few seconds to settle.
-        let tr = format!("\"{exe_path}\" --apply-profile \"{profile_name}\" --minimized");
         let (code, output) = run(&[
             "/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY", "0000:15", "/TR", &tr,
         ]);
@@ -198,5 +243,26 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"Two\"") && !text.contains("\"One\""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::imp::build_task_command;
+
+    #[test]
+    fn windows_task_command_quotes_and_validates() {
+        assert_eq!(
+            build_task_command(r"C:\Program Files\RochGPU.exe", "Slot 1").unwrap(),
+            r#""C:\Program Files\RochGPU.exe" --apply-profile "Slot 1" --minimized"#
+        );
+        assert_eq!(
+            build_task_command(r"C:\Apps\RochGPU.exe", r#"My "OC\" Profile\"#).unwrap(),
+            r#""C:\Apps\RochGPU.exe" --apply-profile "My \"OC\\\" Profile\\" --minimized"#
+        );
+        assert!(build_task_command("", "Slot 1").is_err());
+        assert!(build_task_command(r"C:\RochGPU.exe", "  ").is_err());
+        assert!(build_task_command(r"C:\RochGPU.exe", "bad\nname").is_err());
+        assert!(build_task_command("C:\\Roch\0GPU.exe", "Slot 1").is_err());
     }
 }

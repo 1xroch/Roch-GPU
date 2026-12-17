@@ -102,6 +102,35 @@ impl AmdTelemetryMapper {
         value
     }
 
+    /// Bitmask over [`crate::adlx::AdlxTelemetry::METRICS`] of metrics still needed after `pm`:
+    /// PMLog always wins where it returns a valid reading, so ADLX can skip those getters.
+    pub(crate) fn adlx_needed_mask(pm: &HashMap<i32, f64>) -> u32 {
+        let missing = |id: i32, unit: &str, positive: bool| {
+            !pm.get(&id).is_some_and(|&v| Self::valid(v, unit, positive).is_finite())
+        };
+        // Indices match `AdlxTelemetry::METRICS`.
+        let mut mask = (1u32 << 8) | (1u32 << 12); // "vram" and "shared" have no PMLog source
+        for (bit, id, unit, positive) in [
+            (0, 19, "%", false),   // usage
+            (1, 1, "MHz", false),  // core
+            (2, 2, "MHz", false),  // memoryclock
+            (3, 8, "°C", false),   // temperature
+            (4, 27, "°C", false),  // hotspot
+            (5, 23, "W", false),   // power (ASIC)
+            (6, 73, "W", false),   // board
+            (7, 14, "RPM", false), // fan
+            (9, 21, "mV", true),   // voltage
+            (10, 74, "°C", false), // intake
+            (11, 9, "°C", false),  // memorytemp
+            (13, 15, "%", false),  // fanduty
+        ] {
+            if missing(id, unit, positive) {
+                mask |= 1u32 << bit;
+            }
+        }
+        mask
+    }
+
     /// Build a sample from PMLog readings (by sensor id) and ADLX readings (by metric key).
     /// PMLog wins; ADLX fills in what PMLog does not report.
     pub fn map(pm: &HashMap<i32, f64>, adlx: &HashMap<&'static str, f64>) -> GpuTelemetry {

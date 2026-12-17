@@ -569,10 +569,15 @@ impl NvidiaBackend {
                                 "  write recipe: not yet established (no curve write attempted this session)"
                             );
                         }
-                        Some((m, flag)) => {
+                        Some((kind, flag)) => {
+                            let m = match kind {
+                                super::MaskKind::CurveMask | super::MaskKind::ActiveDeltas => mask,
+                                super::MaskKind::Mask103 => private::MASK_103,
+                                super::MaskKind::FullMask => private::FULL_MASK,
+                            };
                             let _ = writeln!(
                                 sb,
-                                "  write recipe: mask {:08X}-{:08X}, entry flag {}",
+                                "  write recipe: {kind:?} ({:08X}-{:08X}), entry flag {}",
                                 m[0],
                                 m[3],
                                 flag.unwrap_or(-1)

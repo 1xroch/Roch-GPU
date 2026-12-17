@@ -84,15 +84,28 @@ pub fn message_box(text: &str, title: &str, buttons: Buttons, icon: Icon) -> boo
 /// Open a URL or a file with its associated program (C# `UseShellExecute = true`).
 #[cfg(windows)]
 pub fn shell_open(target: &str) -> Result<(), String> {
+    shell_open_wide(&wide(target))
+}
+
+/// Open a filesystem path without lossy UTF-8 conversion.
+#[cfg(windows)]
+pub fn shell_open_path(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let target: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    shell_open_wide(&target)
+}
+
+#[cfg(windows)]
+fn shell_open_wide(target: &[u16]) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let (verb, file) = (wide("open"), wide(target));
+    let verb = wide("open");
     // SAFETY: NUL-terminated buffers alive for the call; null parameters/directory are allowed.
     let h = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             verb.as_ptr(),
-            file.as_ptr(),
+            target.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             SW_SHOWNORMAL,
@@ -104,6 +117,16 @@ pub fn shell_open(target: &str) -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn shell_open(target: &str) -> Result<(), String> {
+    shell_open_os(std::ffi::OsStr::new(target))
+}
+
+#[cfg(not(windows))]
+pub fn shell_open_path(path: &std::path::Path) -> Result<(), String> {
+    shell_open_os(path.as_os_str())
+}
+
+#[cfg(not(windows))]
+fn shell_open_os(target: &std::ffi::OsStr) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut child = Command::new("xdg-open")
         .arg(target)
@@ -205,23 +228,58 @@ fn ask_system_dark() -> bool {
     }
 }
 
+/// Collect the top-left coordinates of all visible, non-minimized UI-thread windows matching
+/// `titles` in a single `EnumThreadWindows` pass.
 #[cfg(windows)]
-pub fn window_position(title: &str) -> Option<(i32, i32)> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
-    let window = own_window(title);
-    let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    // SAFETY: queries on a window verified to belong to our process.
-    unsafe {
-        if window.is_null() || IsIconic(window) != 0 || GetWindowRect(window, &mut rect) == 0 {
-            return None;
-        }
+pub fn window_positions(titles: &[&'static str]) -> Vec<(&'static str, (i32, i32))> {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
+    };
+    if titles.is_empty() {
+        return Vec::new();
     }
-    Some((rect.left, rect.top))
+    struct Collect<'a> {
+        titles: &'a [&'static str],
+        found: Vec<(&'static str, (i32, i32))>,
+    }
+    unsafe extern "system" fn visit(window: HWND, data: isize) -> i32 {
+        // SAFETY: EnumThreadWindows is synchronous and data points to our live Collect.
+        let state = unsafe { &mut *(data as *mut Collect<'_>) };
+        if unsafe { IsWindowVisible(window) == 0 || IsIconic(window) != 0 } {
+            return 1;
+        }
+        let mut text = [0u16; 256];
+        let count = unsafe { GetWindowTextW(window, text.as_mut_ptr(), text.len() as i32) };
+        if count <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&text[..count as usize]);
+        if let Some(&matched) = state.titles.iter().find(|&&t| t == title)
+            && !state.found.iter().any(|(t, _)| *t == matched)
+        {
+            let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if unsafe { GetWindowRect(window, &mut rect) != 0 } {
+                state.found.push((matched, (rect.left, rect.top)));
+                if state.found.len() == state.titles.len() {
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+    let mut state = Collect { titles, found: Vec::with_capacity(titles.len()) };
+    // SAFETY: all enumerated windows belong to this UI thread, including immediate viewports.
+    unsafe {
+        EnumThreadWindows(GetCurrentThreadId(), Some(visit), &mut state as *mut Collect<'_> as isize);
+    }
+    state.found
 }
 
 #[cfg(not(windows))]
-pub fn window_position(_: &str) -> Option<(i32, i32)> {
-    None
+pub fn window_positions(_: &[&'static str]) -> Vec<(&'static str, (i32, i32))> {
+    Vec::new()
 }
 
 /// Keep resized or restored viewports inside their monitor's usable desktop.

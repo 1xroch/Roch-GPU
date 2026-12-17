@@ -586,6 +586,7 @@ impl GpuBackend for MockBackend {
         self.volt_boost = 0;
         self.volt_offset = 0;
         self.volt_lock_mv = 0;
+        self.curve_delta_mhz = [0; 8];
         self.fan_mut(gpu).manual = false;
         // The private domains too: a mock that forgets the same thing agrees with the bug.
         self.xbar = 0;

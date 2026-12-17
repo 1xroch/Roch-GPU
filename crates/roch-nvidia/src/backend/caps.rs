@@ -162,9 +162,9 @@ impl NvidiaBackend {
             }
         }
 
-        // Core voltage rail (NVVDD) and MSVDD: read rather than assumed. A card without the family
-        // reports nothing and the controls hide.
-        let rails = rail_caps(&private::read_volt_rails(g));
+        // Core voltage rail (NVVDD) and MSVDD: read rather than assumed (using cached rail mask).
+        let rail_mask = self.rail_mask_for(gpu, g);
+        let rails = rail_caps(&private::read_volt_rails_with_mask(g, rail_mask));
         let nvvdd = rails.get(&private::RAIL_NVVDD).copied().unwrap_or_default();
         let msvdd = rails.get(&private::RAIL_MSVDD).copied().unwrap_or_default();
 

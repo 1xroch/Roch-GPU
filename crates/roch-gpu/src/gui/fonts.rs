@@ -62,12 +62,20 @@ const STYLE_WORDS: &[&str] = &[
     "Black",
     "Thin",
     "ExtraLight",
-    "Extra Light",
     "ExtraBold",
-    "Extra Bold",
     "Heavy",
     "Condensed",
     "Narrow",
+];
+
+#[cfg(any(windows, test))]
+const TWO_WORD_STYLES: &[(&str, &str)] = &[
+    ("Extra", "Light"),
+    ("Extra", "Bold"),
+    ("Semi", "Light"),
+    ("Semi", "Bold"),
+    ("Ultra", "Light"),
+    ("Ultra", "Bold"),
 ];
 
 /// "Consolas Bold (TrueType)" -> ("Consolas", "Bold").
@@ -76,8 +84,16 @@ fn split_name(entry: &str) -> (String, String) {
     let base = entry.split(" (").next().unwrap_or(entry).trim();
     let mut family: Vec<&str> = base.split(' ').collect();
     let mut style: Vec<&str> = Vec::new();
-    while let Some(last) = family.last() {
-        if family.len() > 1 && STYLE_WORDS.iter().any(|w| w.eq_ignore_ascii_case(last)) {
+    while family.len() > 1 {
+        if family.len() > 2
+            && let [.., a, b] = family.as_slice()
+            && TWO_WORD_STYLES.iter().any(|(x, y)| x.eq_ignore_ascii_case(a) && y.eq_ignore_ascii_case(b))
+        {
+            let b = family.pop().unwrap();
+            let a = family.pop().unwrap();
+            style.insert(0, b);
+            style.insert(0, a);
+        } else if STYLE_WORDS.iter().any(|w| w.eq_ignore_ascii_case(family[family.len() - 1])) {
             style.insert(0, family.pop().unwrap());
         } else {
             break;
@@ -142,6 +158,7 @@ pub fn families_from_entries(entries: &[(String, String)], fonts_dir: &Path) -> 
 
 #[cfg(windows)]
 fn read_values(root: winreg::RegKey, fonts_dir: &Path) -> Vec<(String, String)> {
+    use winreg::types::FromRegValue as _;
     let Ok(key) =
         root.open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts", winreg::enums::KEY_READ)
     else {
@@ -149,8 +166,8 @@ fn read_values(root: winreg::RegKey, fonts_dir: &Path) -> Vec<(String, String)> 
     };
     key.enum_values()
         .filter_map(Result::ok)
-        .filter_map(|(name, _)| {
-            let value: String = key.get_value(&name).ok()?;
+        .filter_map(|(name, raw)| {
+            let value = String::from_reg_value(&raw).ok()?;
             Some((name, font_path(&value, fonts_dir).to_string_lossy().into_owned()))
         })
         .collect()
@@ -185,7 +202,12 @@ pub fn families_from_fc_list(listing: &str) -> Vec<Family> {
         let entry = found.entry(family.to_string()).or_default();
         // fontconfig's spacing: 90 is dual width, 100 mono, 110 charcell. Proportional prints nothing.
         entry.2 |= spacing.parse::<i32>().is_ok_and(|s| s >= 90);
-        if style.eq_ignore_ascii_case("Regular") || style.eq_ignore_ascii_case("Book") {
+        if style.is_empty()
+            || style.eq_ignore_ascii_case("Regular")
+            || style.eq_ignore_ascii_case("Book")
+            || style.eq_ignore_ascii_case("Normal")
+            || style.eq_ignore_ascii_case("Roman")
+        {
             entry.0.get_or_insert(path);
         } else if style.eq_ignore_ascii_case("Bold") {
             entry.1.get_or_insert(path);
@@ -206,6 +228,7 @@ pub fn families_from_fc_list(listing: &str) -> Vec<Family> {
 #[cfg(not(windows))]
 pub fn installed_families() -> Vec<Family> {
     let listing = std::process::Command::new("fc-list")
+        .env("LC_ALL", "C")
         .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n"])
         .output()
         .ok()
@@ -216,7 +239,7 @@ pub fn installed_families() -> Vec<Family> {
 }
 
 /// The system's own faces, by fontconfig's reckoning: its monospace, regular and bold, and whichever
-/// font best covers the few symbols a monospace font tends to lack (◀ ▶ ☀ →). `None` for anything
+/// font best covers the few symbols a monospace font tends to lack (◀ ▶ ☀ → ⚙). `None` for anything
 /// fontconfig cannot answer, in which case egui's built-in fonts are what is left.
 #[cfg(not(windows))]
 pub fn system_faces() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
@@ -225,7 +248,7 @@ pub fn system_faces() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
         let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
         (out.status.success() && is_font_file(&path) && path.is_file()).then_some(path)
     };
-    (matched("monospace:regular"), matched("monospace:bold"), matched(":charset=25c0 25b6 2600 2192"))
+    (matched("monospace:regular"), matched("monospace:bold"), matched(":charset=25c0 25b6 2600 2192 2699"))
 }
 
 pub fn find_family(name: &str) -> Option<Family> {
@@ -239,6 +262,10 @@ mod tests {
     fn names_split_into_family_and_style() {
         assert_eq!(split_name("Consolas Bold (TrueType)"), ("Consolas".into(), "Bold".into()));
         assert_eq!(split_name("Cascadia Code SemiBold (TrueType)"), ("Cascadia Code".into(), "SemiBold".into()));
+        assert_eq!(
+            split_name("Cascadia Code Extra Light Italic (TrueType)"),
+            ("Cascadia Code".into(), "Extra Light Italic".into())
+        );
         assert_eq!(split_name("Arial (TrueType)"), ("Arial".into(), String::new()));
         assert_eq!(split_name("Black (TrueType)"), ("Black".into(), String::new()));
     }

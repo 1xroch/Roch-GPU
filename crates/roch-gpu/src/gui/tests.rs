@@ -1132,3 +1132,50 @@ fn a_reset_that_landed_is_not_reported_failed_over_the_journal() {
     assert!(log.contains("Reset: the recovery journal could not record it"), "{log}");
     let _ = std::fs::remove_dir(&path);
 }
+
+#[test]
+fn disarming_lever_does_not_mark_editor_dirty() {
+    let f = fixture();
+    let mut vm = vm(&f);
+    let lo = vm.caps.memory_lock_min_mhz;
+    vm.set(Field::MemoryLockMin, lo);
+    vm.set(Field::MemoryLockMax, lo);
+    vm.apply();
+    vm.run_jobs_inline();
+    vm.set_lever(XocLever::MEMORY_CLOCK, true);
+    vm.run_jobs_inline();
+    assert!(!vm.pending_changes());
+    vm.set_lever(XocLever::MEMORY_CLOCK, false);
+    vm.run_jobs_inline();
+    assert!(!vm.pending_changes(), "Disable already wrote to the card and must not leave changes pending");
+}
+
+#[test]
+fn clearing_active_startup_slot_queues_one_unregister_and_does_not_error() {
+    let f = fixture();
+    let mut vm = vm(&f);
+    vm.set_save_armed(true);
+    vm.on_slot_clicked(1);
+    vm.set_startup_profile(Some("Slot 1".into()));
+    vm.set_apply_on_startup(true);
+    vm.run_jobs_inline();
+    assert!(vm.apply_on_startup() && f.startup.exists());
+
+    vm.clear_slot(1);
+    vm.run_jobs_inline();
+    assert!(!vm.apply_on_startup() && !f.startup.exists());
+    assert!(!vm.status_is_error, "{}", vm.status);
+    assert_eq!(vm.startup_profile(), None);
+}
+
+#[test]
+fn rtx50_slot_summary_omits_zero_hardware_temp_limit() {
+    let f = rtx50_fixture();
+    let mut vm = vm(&f);
+    vm.commit_input(Field::SoftTempLimit, "75");
+    vm.set_save_armed(true);
+    vm.on_slot_clicked(1);
+    let summary = &vm.slots()[0].summary;
+    assert!(summary.contains("soft temp 75 °C"), "{summary}");
+    assert!(!summary.contains("temp 0"), "must not display a bogus 0 °C hardware temp limit: {summary}");
+}

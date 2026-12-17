@@ -7,5 +7,5 @@ pub fn min_a(stock_milliamps: i32) -> i32 {
 }
 
 pub fn max_a(stock_milliamps: i32) -> i32 {
-    if stock_milliamps > 0 { stock_milliamps.wrapping_mul(3) / 2000 } else { 0 }
+    if stock_milliamps > 0 { (i64::from(stock_milliamps) * 3 / 2000) as i32 } else { 0 }
 }

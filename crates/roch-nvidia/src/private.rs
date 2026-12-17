@@ -346,6 +346,9 @@ pub fn blackwell_map_confirmed(edge_raw: u32, gpu_temperature_c: f64) -> bool {
 /// the public temperature (a maximum of on-die sensors cannot sit under the edge; the 10 °C allows
 /// for the public reading's lag while the card cools).
 pub fn blackwell_hotspot(raw: u32, gpu_temperature_c: f64) -> Option<f64> {
+    if raw == u32::MAX || poisoned(raw) {
+        return None;
+    }
     let c = RegisterDecode::Q8_8.celsius(raw);
     (c > 0.0 && c < 150.0 && c + 10.0 >= gpu_temperature_c).then_some(c)
 }
@@ -830,6 +833,45 @@ pub fn parse_curve_raw(b: &[u8], size: usize) -> Vec<(i32, i32)> {
     pts
 }
 
+/// Decode a raw curve buffer of declared `size` keeping hardware slot alignment and full `(µV, kHz)`
+/// precision: empty slots stay `(0, 0)` so indices match the delta table 1-to-1, stopping where
+/// voltage steps back down for the next clock domain and trimming trailing empty slots.
+pub fn parse_curve_raw_slots(b: &[u8], size: usize) -> Vec<(u32, i32)> {
+    let total = MASK_POINTS.min(size.saturating_sub(HEADER_BYTES) / ENTRY_BYTES);
+    let mut pts = Vec::with_capacity(total);
+    let mut last_uv = 0;
+    for i in 0..total {
+        let off = HEADER_BYTES + i * ENTRY_BYTES;
+        let freq_khz = rd_i32(b, off + 4);
+        let volt_uv = rd_i32(b, off + 8);
+        if volt_uv <= 0 || freq_khz <= 0 {
+            pts.push((0, 0));
+            continue;
+        }
+        if volt_uv < last_uv {
+            break;
+        }
+        last_uv = volt_uv;
+        pts.push((volt_uv as u32, freq_khz));
+    }
+    while pts.last() == Some(&(0, 0)) {
+        pts.pop();
+    }
+    pts
+}
+
+/// Like [`read_curve_raw`] but returns slot-aligned `(voltage µV, frequency kHz)` entries.
+pub fn read_curve_raw_slots(h: GpuHandle, mask: &[u32; 4], gpu_entries: usize, version: u32) -> (i32, Vec<(u32, i32)>) {
+    let Some(f) = raw(id::GPU_GET_VFP_CURVE) else { return (-1, Vec::new()) };
+    let size = curve_table_size(gpu_entries);
+    let mut b = curve_request(size, version, mask);
+    let status = invoke(f, h, &mut b);
+    if status != 0 {
+        return (status, Vec::new());
+    }
+    (status, parse_curve_raw_slots(b.bytes(), size))
+}
+
 /// `ReadCurveRaw` with the default trailing layout (23 entries, 1064-word tail).
 pub fn read_curve_raw(h: GpuHandle, mask: &[u32; 4], gpu_entries: usize, version: u32) -> (i32, Vec<(i32, i32)>) {
     read_curve_raw_with(h, mask, gpu_entries, version, MEM_CURVE_ENTRIES, CURVE_TAIL_UINTS)
@@ -1172,7 +1214,11 @@ pub fn dump_rail_status(h: GpuHandle) -> Vec<(i32, String)> {
 
 /// `ReadVoltRails`: every rail the GPU reports. Empty when unsupported.
 pub fn read_volt_rails(h: GpuHandle) -> Vec<VoltRail> {
-    let mask = read_rail_mask(h);
+    read_volt_rails_with_mask(h, read_rail_mask(h))
+}
+
+/// Like [`read_volt_rails`] using an already-probed rail mask.
+pub fn read_volt_rails_with_mask(h: GpuHandle, mask: u32) -> Vec<VoltRail> {
     if mask == 0 {
         return Vec::new();
     }
@@ -1192,8 +1238,7 @@ pub fn read_volt_rails(h: GpuHandle) -> Vec<VoltRail> {
 /// buffer is zeroes, and writing it set the other rail back to no offset and zeroed fields the driver
 /// validates, all under a status that reads as this rail's success. So a failed read is returned as
 /// the status and nothing is written, as the OCP write already does.
-fn write_rail_fields(h: GpuHandle, rail: i32, fields: &[usize], offset_uv: i32) -> i32 {
-    let mask = read_rail_mask(h);
+fn write_rail_fields(h: GpuHandle, mask: u32, rail: i32, fields: &[usize], offset_uv: i32) -> i32 {
     let Some(slot) = rail_slot(mask, rail) else { return -1 };
     let (Some(set), Some(get)) = (raw(FN_VOLT_RAILS_SET_CONTROL), raw(FN_VOLT_RAILS_GET_CONTROL)) else {
         return -1;
@@ -1217,7 +1262,11 @@ fn write_rail_fields(h: GpuHandle, rail: i32, fields: &[usize], offset_uv: i32) 
 /// may drop to. One field, unlike the maximum: verified by moving NVVDD's floor 800 → 850 mV and
 /// back with MSVDD's floor unmoved. Returns the NVAPI status; -1 when unavailable.
 pub fn write_volt_rail_min_offset(h: GpuHandle, rail: i32, offset_uv: i32) -> i32 {
-    write_rail_fields(h, rail, &[CONTROL_MIN_OFFSET], offset_uv)
+    write_volt_rail_min_offset_with_mask(h, read_rail_mask(h), rail, offset_uv)
+}
+
+pub fn write_volt_rail_min_offset_with_mask(h: GpuHandle, mask: u32, rail: i32, offset_uv: i32) -> i32 {
+    write_rail_fields(h, mask, rail, &[CONTROL_MIN_OFFSET], offset_uv)
 }
 
 /// `WriteVoltRailMaxOffset`: signed µV offset on a rail's maximum, primary and alternate together —
@@ -1225,7 +1274,11 @@ pub fn write_volt_rail_min_offset(h: GpuHandle, rail: i32, offset_uv: i32) -> i3
 /// Read-modify-write, so every reserved field the driver validates goes back as it arrived.
 /// Returns the NVAPI status; -1 when unavailable.
 pub fn write_volt_rail_max_offset(h: GpuHandle, rail: i32, offset_uv: i32) -> i32 {
-    write_rail_fields(h, rail, &[CONTROL_MAX_OFFSET, CONTROL_ALT_MAX_OFFSET], offset_uv)
+    write_volt_rail_max_offset_with_mask(h, read_rail_mask(h), rail, offset_uv)
+}
+
+pub fn write_volt_rail_max_offset_with_mask(h: GpuHandle, mask: u32, rail: i32, offset_uv: i32) -> i32 {
+    write_rail_fields(h, mask, rail, &[CONTROL_MAX_OFFSET, CONTROL_ALT_MAX_OFFSET], offset_uv)
 }
 
 // ================================================================== OCP current limits
@@ -1491,13 +1544,33 @@ pub fn parse_power_rails(w: &[i32], entry0: usize, stride: usize) -> Vec<PowerRa
 /// `ReadPowerRails`: every power-monitor channel, decoded. Read-only. Empty when neither shape
 /// answers with a channel.
 pub fn read_power_rails(h: GpuHandle) -> Vec<PowerRail> {
-    for (size, entry0, stride) in POWER_SHAPES {
+    let mut hint = None;
+    read_power_rails_cached(h, &mut hint)
+}
+
+/// Like [`read_power_rails`], remembering the winning [`POWER_SHAPES`] index across calls so later
+/// polls do not probe a rejected layout first.
+pub fn read_power_rails_cached(h: GpuHandle, shape_hint: &mut Option<usize>) -> Vec<PowerRail> {
+    if let Some(idx) = *shape_hint
+        && let Some(&(size, entry0, stride)) = POWER_SHAPES.get(idx)
+    {
+        let (st, w) = call_raw(h, FN_POWER_MONITOR_STATUS, size, 1, Some(0x04), POWER_CHANNEL_MASK);
+        if st == 0 && !w.is_empty() {
+            let out = parse_power_rails(&w, entry0, stride);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        *shape_hint = None;
+    }
+    for (idx, &(size, entry0, stride)) in POWER_SHAPES.iter().enumerate() {
         let (st, w) = call_raw(h, FN_POWER_MONITOR_STATUS, size, 1, Some(0x04), POWER_CHANNEL_MASK);
         if st != 0 || w.is_empty() {
             continue;
         }
         let out = parse_power_rails(&w, entry0, stride);
         if !out.is_empty() {
+            *shape_hint = Some(idx);
             return out;
         }
     }
@@ -1539,8 +1612,12 @@ pub fn parse_rail_voltages(b: &[u8]) -> BTreeMap<i32, u32> {
 
 /// `ReadRailVoltagesUv`: measured voltage per rail index, in µV. Empty when the family is absent.
 pub fn read_rail_voltages_uv(h: GpuHandle) -> BTreeMap<i32, u32> {
+    read_rail_voltages_uv_with_mask(h, read_rail_mask(h))
+}
+
+/// Like [`read_rail_voltages_uv`] using an already-probed rail mask.
+pub fn read_rail_voltages_uv_with_mask(h: GpuHandle, mask: u32) -> BTreeMap<i32, u32> {
     let Some(f) = raw(FN_VOLT_ADC) else { return BTreeMap::new() };
-    let mask = read_rail_mask(h);
     if mask == 0 {
         return BTreeMap::new();
     }
@@ -2152,10 +2229,13 @@ mod tests {
         assert!(!blackwell_map_confirmed(0, 0.5));
         assert_eq!(blackwell_hotspot(0x4000_25B0, 30.0), Some(37.6875));
         assert_eq!(blackwell_hotspot(0x4000_5608, 69.0), Some(86.03125));
-        // 0 and 255 C are "no reading" markers; a maximum far below the edge is not a hot spot.
+        // 0 and 255 C are "no reading" markers; poisoned/0xFFFF_FFFF words and readings far below
+        // the edge are rejected as well.
         assert_eq!(blackwell_hotspot(0, 30.0), None);
         assert_eq!(blackwell_hotspot(0xFF00, 30.0), None);
         assert_eq!(blackwell_hotspot(0x1000, 30.0), None);
+        assert_eq!(blackwell_hotspot(0xBADF_25B0, 30.0), None);
+        assert_eq!(blackwell_hotspot(u32::MAX, 30.0), None);
     }
 
     fn put(b: &mut [u8], off: usize, v: i32) {
@@ -2224,6 +2304,12 @@ mod tests {
         point(&mut b, 127, 515, 405); // next domain starting: stop
         let pts = parse_curve_raw(&b, size);
         assert_eq!(pts, vec![(450, 800), (500, 900), (1090, 2800), (1240, 3100)]);
+        let slots = parse_curve_raw_slots(&b, size);
+        assert_eq!(slots.len(), 127);
+        assert_eq!(slots[0], (450_000, 800_000));
+        assert_eq!(slots[1], (0, 0), "empty slot preserves hardware index");
+        assert_eq!(slots[2], (500_000, 900_000));
+        assert_eq!(slots[126], (1_240_000, 3_100_000));
         assert!(parse_curve_raw(&b, 10).is_empty(), "undersized declared buffer is safe");
 
         // The struct reader stops at 103 points.

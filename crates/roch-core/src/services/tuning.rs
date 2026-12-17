@@ -115,7 +115,7 @@ impl Events {
         for f in listeners {
             f(message);
         }
-        self.send(ServiceEvent::Log(message.to_string()));
+        self.send_with(|| ServiceEvent::Log(message.to_string()));
     }
 
     fn logs(&self, messages: Vec<String>) {
@@ -130,16 +130,23 @@ impl Events {
         for f in listeners {
             f(t);
         }
-        self.send(ServiceEvent::Telemetry(Arc::new(t.clone())));
+        self.send_with(|| ServiceEvent::Telemetry(Arc::new(t.clone())));
     }
 
-    fn send(&self, event: ServiceEvent) {
+    fn send_with(&self, make: impl FnOnce() -> ServiceEvent) {
         let mut channels = lock(&self.channels);
         if channels.is_empty() {
             return;
         }
+        let last = channels.len() - 1;
+        let mut idx = 0usize;
+        let mut event = Some(make());
         // A full channel loses this one event; a dropped receiver unsubscribes itself.
-        channels.retain(|tx| !matches!(tx.try_send(event.clone()), Err(TrySendError::Disconnected(_))));
+        channels.retain(|tx| {
+            let item = if idx == last { event.take().unwrap() } else { event.as_ref().unwrap().clone() };
+            idx += 1;
+            !matches!(tx.try_send(item), Err(TrySendError::Disconnected(_)))
+        });
     }
 }
 
@@ -726,17 +733,6 @@ fn add_clamp_notes(notes: &mut Vec<String>, caps: &GpuCapabilities, asked: &Tuni
         // card holds itself. That is a choice, not a surprise, so it gets no note (the log and the
         // slider's tooltip still say so).
     }
-    // A voltage cap is itself a clock lock, and it is written after the range (see
-    // set_xoc_lever), so it replaces a range asked for in the same apply. Measured on an RTX 5060
-    // Ti: a 210..2400 MHz range under a 950 mV cap ran at 2760 MHz, with the apply reporting success.
-    if asked.xoc_armed.has(XocLever::CLOCK_RANGE)
-        && caps.can_lock_clocks
-        && caps.voltage_style == VoltageControlStyle::Absolute
-        && applied.target_voltage_mv > 0
-        && applied.target_voltage_mv < caps.stock_max_voltage_mv
-    {
-        notes.push(cap_replaces_range_note(applied.target_voltage_mv));
-    }
 }
 
 /// Said wherever a clock range is written beside a voltage cap: on NVIDIA the two are one driver
@@ -940,9 +936,18 @@ fn write_fans(
     per_fan: &[i32],
     curve: &FanCurve,
     t: &mut Attempts,
-) {
+) -> Option<FanSettings> {
     let lo = caps.fan_min_percent;
     let hi = if caps.fan_max_percent <= 0 { 100 } else { caps.fan_max_percent };
+    let percent = clamp_i32(percent, lo, hi);
+    let trimmed = if caps.fan_count > 0 && per_fan.len() > caps.fan_count as usize {
+        &per_fan[..caps.fan_count as usize]
+    } else {
+        per_fan
+    };
+    let clamped_per_fan: Vec<i32> = trimmed.iter().map(|&d| clamp_i32(d, lo, hi)).collect();
+    let mut norm_curve = curve.clone_config();
+    norm_curve.normalize();
     let errors_before = t.errors.len();
     // Only this card's curve stops: another card's keeps running.
     drv.fan_curves.remove(&gpu);
@@ -954,14 +959,13 @@ fn write_fans(
             // Fewer than two duties is one duty for every fan: -1 is "all coolers", and a single
             // entry addressed to cooler 1 would leave the rest wherever they were. So is a card whose
             // fans only move together (a per-fan list from a profile saved on another card).
-            if per_fan.len() < 2 || caps.fans_move_together {
-                t.run("Fan fixed", drv.backend.set_fan_speed(gpu, -1, clamp_i32(percent, lo, hi)));
+            if clamped_per_fan.len() < 2 || caps.fans_move_together {
+                t.run("Fan fixed", drv.backend.set_fan_speed(gpu, -1, percent));
             } else {
                 // Cooler ids start at 1: the list position is the fan, the id is what the driver
                 // answers to.
-                for (i, &duty) in per_fan.iter().enumerate() {
+                for (i, &duty) in clamped_per_fan.iter().enumerate() {
                     let id = i as i32 + 1;
-                    let duty = clamp_i32(duty, lo, hi);
                     t.run(&format!("Fan {id} fixed"), drv.backend.set_fan_speed(gpu, id, duty));
                 }
             }
@@ -970,16 +974,19 @@ fn write_fans(
             if caps.fan_curve_is_hardware {
                 // The driver runs it, so it survives this app closing — and no polling loop means
                 // no fan oscillation if the app is busy.
-                t.run("Fan curve", drv.backend.set_fan_curve(gpu, curve));
+                t.run("Fan curve", drv.backend.set_fan_curve(gpu, &norm_curve));
             } else {
-                drv.fan_curves.insert(gpu, CurveRun { curve: curve.clone_config(), last_sent: f64::NAN });
+                drv.fan_curves.insert(gpu, CurveRun { curve: norm_curve.clone_config(), last_sent: f64::NAN });
                 // First step happens on the next poll, using the live temperature.
             }
         }
     }
     if t.errors.len() == errors_before {
-        let settings = FanSettings { mode, percent, per_fan: per_fan.to_vec(), curve: curve.clone_config() };
-        drv.fans_set.insert(gpu, settings);
+        let settings = FanSettings { mode, percent, per_fan: clamped_per_fan, curve: norm_curve };
+        drv.fans_set.insert(gpu, settings.clone());
+        Some(settings)
+    } else {
+        None
     }
 }
 
@@ -999,24 +1006,19 @@ impl Inner {
     }
 
     fn poll_foreground(&self) -> Result<()> {
-        let gpu = self.gpu();
-        let t = {
+        let (gpu, t) = {
             let mut drv = lock(&self.driver);
+            // `select_gpu` moves the index under the driver lock, so reading it under the same lock
+            // guarantees this sample belongs to the selected card.
+            let gpu = self.gpu();
             let t = drv.backend.read_telemetry(gpu)?;
-            // `select_gpu` moves the index under the driver lock, so checking it under the same lock
-            // settles which card this reading belongs to. A switch between reading the index and
-            // taking the lock otherwise filed the old card's sample as the new one's: shown, kept in
-            // its history, and fed into its observed voltage ceiling, which is saved by card name.
-            if self.gpu() != gpu {
-                return Ok(());
-            }
             {
                 let mut st = lock(&self.state);
                 st.latest = Some(t.clone());
                 st.note_voltage_observation(t.voltage_mv, t.gpu_load_percent);
             }
             self.history.add(t.clone());
-            t
+            (gpu, t)
         };
         self.run_fan_curve(gpu, &t);
         self.run_soft_thermal(gpu, &t, true);
@@ -1031,18 +1033,18 @@ impl Inner {
     /// has one valid field and would show up in the graphs as a run of zeroes. The graphs keep a gap
     /// for the time you were gaming.
     fn poll_background(&self) -> Result<()> {
-        let gpu = self.gpu();
-        self.run_other_fan_curves(gpu);
-        let wanted = {
-            let drv = lock(&self.driver);
-            drv.fan_curves.contains_key(&gpu) || drv.thermal.wants_samples(gpu)
+        let selected = self.gpu();
+        self.run_other_fan_curves(selected);
+        let reading = {
+            let mut drv = lock(&self.driver);
+            let gpu = self.gpu();
+            if !(drv.fan_curves.contains_key(&gpu) || drv.thermal.wants_samples(gpu)) {
+                return Ok(());
+            }
+            (gpu, drv.backend.read_temperature_only(gpu)?)
         };
-        if !wanted {
-            return Ok(());
-        }
-        let t = lock(&self.driver).backend.read_temperature_only(gpu)?;
-        self.run_fan_curve(gpu, &t);
-        self.run_soft_thermal(gpu, &t, true);
+        self.run_fan_curve(reading.0, &reading.1);
+        self.run_soft_thermal(reading.0, &reading.1, true);
         Ok(())
     }
 
@@ -1188,7 +1190,9 @@ impl Inner {
                     Confirmed::Stopped => {
                         // Best effort: a driver refusing every write probably refuses this too, but a
                         // cap left standing with nobody managing it is the worse outcome.
-                        let _ = thermal_restore(drv, gpu, &b, true);
+                        if thermal_restore(drv, gpu, &b, true).is_ok() {
+                            drv.thermal.ctl.clear_ceiling();
+                        }
                         logs.push(format!(
                             "Thermal limit: could not move the core clock ceiling: {failure} — stopped after {} \
                              failed attempts. Press Apply to try again.",
@@ -1230,7 +1234,18 @@ impl Inner {
 
     fn poll_loop(&self, interval: Duration, cancel: Receiver<PollSignal>) {
         loop {
-            if !matches!(cancel.try_recv(), Err(TryRecvError::Empty) | Ok(PollSignal::Wake)) {
+            let mut stop = false;
+            loop {
+                match cancel.try_recv() {
+                    Ok(PollSignal::Wake) => continue,
+                    Err(TryRecvError::Empty) => break,
+                    Ok(PollSignal::Stop) | Err(TryRecvError::Disconnected) => {
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+            if stop {
                 break;
             }
             let background = self.background_mode.load(Ordering::SeqCst);
@@ -1465,30 +1480,33 @@ impl TuningService {
     }
 
     pub fn read_graphics_info(&self) -> GpuGraphicsInfo {
+        let mut drv = lock(&self.inner.driver);
         let gpu = self.gpu();
-        lock(&self.inner.driver).backend.read_graphics_info(gpu)
+        drv.backend.read_graphics_info(gpu)
     }
 
     pub fn read_tuning_state(&self) -> Result<GpuTuningState> {
+        let mut drv = lock(&self.inner.driver);
         let gpu = self.gpu();
-        lock(&self.inner.driver).backend.read_tuning_state(gpu)
+        drv.backend.read_tuning_state(gpu)
     }
 
     /// The voltage cap in force on the selected card, in mV (0 = none, -1 = the backend cannot say).
     /// While the software temperature limit holds a ceiling, a cap the ceiling stands in for is
     /// reported: the card reads no lock of its own then, but the cap still holds the core.
     pub fn read_voltage_lock_mv(&self) -> i32 {
-        let gpu = self.gpu();
         let mut drv = lock(&self.inner.driver);
+        let gpu = self.gpu();
         let folded = drv.thermal.folded_cap_mv();
         if folded > 0 { folded } else { drv.backend.read_voltage_lock_mv(gpu) }
     }
 
     /// Curve-editor cap changes share the driver lock with full-profile writes.
     pub fn set_voltage_lock(&self, target_mv: i32) -> Result<()> {
-        let gpu = self.gpu();
         let mut guard = lock(&self.inner.driver);
         let drv = &mut *guard;
+        let gpu = self.gpu();
+        let prev_cap = drv.thermal.voltage_cap;
         // NVIDIA may hold the cap through the same clock lock the thermal limit is holding, and
         // refuses to while another ceiling owns it: hand the lock back first. The next step writes
         // the ceiling again, under whatever cap this sets.
@@ -1496,8 +1514,12 @@ impl TuningService {
             let b = thermal_bounds(&self.state(), 0);
             thermal_restore(drv, gpu, &b, false)?;
         }
+        if let Err(e) = drv.backend.set_voltage_lock(gpu, target_mv) {
+            drv.thermal.voltage_cap = prev_cap;
+            drv.thermal.clock_range_rewritten(false);
+            return Err(e);
+        }
         drv.thermal.clock_range_rewritten(true);
-        drv.backend.set_voltage_lock(gpu, target_mv)?;
         let mut st = self.state();
         // On NVIDIA the cap had replaced an armed Clock Range (one driver lock, last write wins), so
         // clearing it left the clock unpinned while the lever still read as live: write the range
@@ -1675,9 +1697,9 @@ impl TuningService {
     /// Apply every setting in the profile. Returns the per-setting failures plus `Note:` messages
     /// (empty, or only notes, on success — see [`crate::only_notes`]).
     pub fn apply(&self, profile: &TuningProfile) -> Vec<String> {
-        let gpu = self.gpu();
         let mut guard = lock(&self.inner.driver);
         let drv = &mut *guard;
+        let gpu = self.gpu();
         let mut st_guard = self.state();
         let st = &mut *st_guard;
         let caps = st.caps.clone();
@@ -1735,6 +1757,7 @@ impl TuningService {
             if boost_pct == 0 && p.target_voltage_mv > ceiling {
                 boost_pct = voltage_plan::compute(p.target_voltage_mv, ceiling, st.boost_ceiling_mv()).0;
                 if boost_pct > 0 {
+                    p.voltage_boost_percent = boost_pct;
                     a.log(format!(
                         "Legacy profile: target {} mV above ceiling → boost {boost_pct}%",
                         p.target_voltage_mv
@@ -1758,6 +1781,18 @@ impl TuningService {
                     "Undervolt {} mV → cap {lock_mv} mV (ceiling {ceiling} mV)",
                     signed(p.voltage_offset_mv)
                 ));
+            }
+
+            // A voltage cap is itself a clock lock, and it is written after the range (see
+            // set_xoc_lever), so it replaces a range asked for in the same apply. Measured on an RTX
+            // 5060 Ti: a 210..2400 MHz range under a 950 mV cap ran at 2760 MHz, with the apply
+            // reporting success.
+            if p.xoc_armed.has(XocLever::CLOCK_RANGE)
+                && caps.can_lock_clocks
+                && lock_mv > 0
+                && (p.clock_lock_min_mhz > 0 || p.clock_lock_max_mhz > 0)
+            {
+                a.errors.push(cap_replaces_range_note(lock_mv));
             }
 
             curve_offset_mv = 0;
@@ -1979,9 +2014,9 @@ impl TuningService {
     /// Arm or disarm one lever and write it now, leaving every other lever and all the ungated
     /// settings alone. The profile supplies the value to arm with; disarming ignores it.
     pub fn set_xoc_lever(&self, profile: &TuningProfile, lever: XocLever, on: bool) -> Vec<String> {
-        let gpu = self.gpu();
         let mut guard = lock(&self.inner.driver);
         let drv = &mut *guard;
+        let gpu = self.gpu();
         let mut st_guard = self.state();
         let st = &mut *st_guard;
 
@@ -1990,8 +2025,9 @@ impl TuningService {
         p.xoc_armed = p.xoc_armed.with(lever, on);
         p.clamp_to(&st.caps);
 
-        let disabling_voltage_rail =
-            !on && (lever == XocLever::NVVDD || lever == XocLever::MSVDD) && st.armed_on_card.has(lever);
+        let disabling_voltage_rail = !on
+            && (lever.has(XocLever::NVVDD) || lever.has(XocLever::MSVDD))
+            && !(st.armed_on_card & lever & (XocLever::NVVDD | XocLever::MSVDD)).is_empty();
         if disabling_voltage_rail && st.caps.can_set_voltage_boost {
             // The persisted rail default is the 0%-boost value. Restore it there, then put the live
             // boost back so the driver can derive this card's effective ceiling. Reading the current
@@ -2014,12 +2050,17 @@ impl TuningService {
             let recap = lever.has(XocLever::CLOCK_RANGE)
                 && st.caps.can_lock_clocks
                 && st.caps.voltage_style == VoltageControlStyle::Absolute;
-            // While the software temperature limit holds a ceiling, the cap is carried by that
-            // ceiling and the card reads none: the one to put back is the one the ceiling stands for.
-            let cap_mv = match (recap, drv.thermal.folded_cap_mv()) {
-                (false, _) => 0,
-                (true, folded) if folded > 0 => folded,
-                (true, _) => drv.backend.read_voltage_lock_mv(gpu),
+            // While the software temperature limit holds a ceiling, the cap was displaced by that
+            // ceiling and the card reads none: restore the remembered cap even when its curve clock
+            // could not be read.
+            let held_cap =
+                drv.thermal.voltage_cap.filter(|(mv, _)| *mv > 0 && drv.thermal.ctl.is_holding()).map(|(mv, _)| mv);
+            let cap_mv = if !recap {
+                0
+            } else if let Some(mv) = held_cap {
+                mv
+            } else {
+                drv.backend.read_voltage_lock_mv(gpu)
             };
             let errors_before = a.errors.len();
             write_xoc(drv.backend.as_mut(), gpu, st, &p, &mut a, lever, false);
@@ -2029,7 +2070,7 @@ impl TuningService {
                 let mechanism = drv.backend.voltage_lock_mechanism();
                 a.log(format!("Voltage lock read-back: {got} mV (asked {cap_mv} mV) via {mechanism}"));
                 st.voltage_lock_mechanism = mechanism;
-                if got >= 0 && (got - cap_mv).abs() > 10 {
+                if got > 0 && (got - cap_mv).abs() > 10 {
                     a.errors.push(format!("Core voltage: asked for {cap_mv} mV, card reports {got} mV."));
                 }
                 if on && range_landed && (p.clock_lock_min_mhz > 0 || p.clock_lock_max_mhz > 0) {
@@ -2043,34 +2084,48 @@ impl TuningService {
             drv.thermal.clock_range_rewritten(true);
         }
 
-        // Keep the applied profile describing the card, so the summary line agrees with it.
+        // Keep the applied profile describing the card, so the summary line agrees with it. Only
+        // update levers whose actual card state reflects the requested change.
+        let armed_now = st.armed_on_card;
         if let Some(ap) = st.applied.as_mut() {
-            ap.xoc_armed = ap.xoc_armed.with(lever, on);
-            let v = |x: i32| if on { x } else { 0 };
-            if lever == XocLever::NVVDD {
-                ap.voltage_rail_max_mv = v(p.voltage_rail_max_mv);
-                ap.voltage_rail_floor_mv = v(p.voltage_rail_floor_mv);
-            } else if lever == XocLever::MSVDD {
-                ap.msvdd_rail_max_mv = v(p.msvdd_rail_max_mv);
-                ap.msvdd_rail_floor_mv = v(p.msvdd_rail_floor_mv);
-            } else if lever == XocLever::XBAR {
-                ap.xbar_offset_mhz = v(p.xbar_offset_mhz);
-            } else if lever == XocLever::SYS {
-                ap.sys_offset_mhz = v(p.sys_offset_mhz);
-            } else if lever == XocLever::VIDEO {
-                ap.video_offset_mhz = v(p.video_offset_mhz);
-            } else if lever == XocLever::CLOCK_RANGE {
-                ap.clock_lock_min_mhz = v(p.clock_lock_min_mhz);
-                ap.clock_lock_max_mhz = v(p.clock_lock_max_mhz);
-            } else if lever == XocLever::MEMORY_CLOCK {
-                ap.memory_clock_lock_min_mhz = v(p.memory_clock_lock_min_mhz);
-                ap.memory_clock_lock_max_mhz = v(p.memory_clock_lock_max_mhz);
-            } else if lever == XocLever::NVVDD_OCP {
+            let sync = |ap: &mut TuningProfile, bit: XocLever, set: fn(&mut TuningProfile, &TuningProfile, bool)| {
+                if lever.has(bit) && armed_now.has(bit) == on {
+                    ap.xoc_armed = ap.xoc_armed.with(bit, on);
+                    set(ap, &p, on);
+                }
+            };
+            sync(ap, XocLever::NVVDD, |ap, p, armed| {
+                ap.voltage_rail_max_mv = if armed { p.voltage_rail_max_mv } else { 0 };
+                ap.voltage_rail_floor_mv = if armed { p.voltage_rail_floor_mv } else { 0 };
+            });
+            sync(ap, XocLever::MSVDD, |ap, p, armed| {
+                ap.msvdd_rail_max_mv = if armed { p.msvdd_rail_max_mv } else { 0 };
+                ap.msvdd_rail_floor_mv = if armed { p.msvdd_rail_floor_mv } else { 0 };
+            });
+            sync(ap, XocLever::XBAR, |ap, p, armed| {
+                ap.xbar_offset_mhz = if armed { p.xbar_offset_mhz } else { 0 };
+            });
+            sync(ap, XocLever::SYS, |ap, p, armed| {
+                ap.sys_offset_mhz = if armed { p.sys_offset_mhz } else { 0 };
+            });
+            sync(ap, XocLever::VIDEO, |ap, p, armed| {
+                ap.video_offset_mhz = if armed { p.video_offset_mhz } else { 0 };
+            });
+            sync(ap, XocLever::CLOCK_RANGE, |ap, p, armed| {
+                ap.clock_lock_min_mhz = if armed { p.clock_lock_min_mhz } else { 0 };
+                ap.clock_lock_max_mhz = if armed { p.clock_lock_max_mhz } else { 0 };
+            });
+            sync(ap, XocLever::MEMORY_CLOCK, |ap, p, armed| {
+                ap.memory_clock_lock_min_mhz = if armed { p.memory_clock_lock_min_mhz } else { 0 };
+                ap.memory_clock_lock_max_mhz = if armed { p.memory_clock_lock_max_mhz } else { 0 };
+            });
+            sync(ap, XocLever::NVVDD_OCP, |ap, p, armed| {
                 // Disarmed puts the stock limit back (write_xoc), which is what the profile's 0 means.
-                ap.nvvdd_ocp_milliamps = v(p.nvvdd_ocp_milliamps);
-            } else if lever == XocLever::MSVDD_OCP {
-                ap.msvdd_ocp_milliamps = v(p.msvdd_ocp_milliamps);
-            }
+                ap.nvvdd_ocp_milliamps = if armed { p.nvvdd_ocp_milliamps } else { 0 };
+            });
+            sync(ap, XocLever::MSVDD_OCP, |ap, p, armed| {
+                ap.msvdd_ocp_milliamps = if armed { p.msvdd_ocp_milliamps } else { 0 };
+            });
         }
         // The NVVDD ceiling is one of the inputs to the boosted ceiling, so refresh.
         refresh_live_voltage_state(drv.backend.as_mut(), gpu, st);
@@ -2084,10 +2139,10 @@ impl TuningService {
 
     /// Restore every tunable to the driver's defaults, every gated lever included.
     pub fn reset_to_defaults(&self) -> Result<()> {
-        let gpu = self.gpu();
         {
             let mut guard = lock(&self.inner.driver);
             let drv = &mut *guard;
+            let gpu = self.gpu();
             let mut st_guard = self.state();
             let st = &mut *st_guard;
             // The driver reset below puts the fans back on auto.
@@ -2119,20 +2174,22 @@ impl TuningService {
 
     /// The extra clock counters, under the same lock as everything else.
     pub fn measure_extra_clocks(&self) -> BTreeMap<String, f64> {
+        let mut drv = lock(&self.inner.driver);
         let gpu = self.gpu();
-        lock(&self.inner.driver).backend.measure_extra_clocks(gpu)
+        drv.backend.measure_extra_clocks(gpu)
     }
 
     /// Read the editable V/F curve points. Empty when the card/driver doesn't expose them.
     pub fn read_vf_curve(&self) -> Result<Vec<VfCurveSample>> {
+        let mut drv = lock(&self.inner.driver);
         let gpu = self.gpu();
-        lock(&self.inner.driver).backend.read_vf_curve(gpu)
+        drv.backend.read_vf_curve(gpu)
     }
 
     /// Write explicit per-point curve targets; every other point returns to stock. Empty clears.
     pub fn set_vf_curve_targets(&self, targets: &[VfCurveSample]) -> Result<()> {
-        let gpu = self.gpu();
         let mut drv = lock(&self.inner.driver);
+        let gpu = self.gpu();
         drv.backend.set_vf_curve_targets(gpu, targets)?;
         // The curve moved, so the clock a voltage cap reaches moved with it: the thermal limit works
         // the cap's clock out again before its next step, and writes its ceiling again under it. The
@@ -2144,8 +2201,8 @@ impl TuningService {
 
     /// Read what the driver currently has, as a profile (seeds the sliders on launch).
     pub fn read_current_as_profile(&self) -> Result<TuningProfile> {
-        let gpu = self.gpu();
         let mut drv = lock(&self.inner.driver);
+        let gpu = self.gpu();
         let holding = drv.thermal.ctl.is_holding();
         let folded_cap = drv.thermal.folded_cap_mv();
         let b = drv.backend.as_mut();
@@ -2183,6 +2240,8 @@ impl TuningService {
             msvdd_rail_max_mv: s.msvdd_rail_max_mv,
             voltage_rail_floor_mv: s.voltage_rail_floor_mv,
             msvdd_rail_floor_mv: s.msvdd_rail_floor_mv,
+            nvvdd_ocp_milliamps: s.nvvdd_ocp_milliamps,
+            msvdd_ocp_milliamps: s.msvdd_ocp_milliamps,
             clock_lock_min_mhz: s.locked_clock_min_mhz,
             clock_lock_max_mhz: s.locked_clock_max_mhz,
             xbar_offset_mhz: s.xbar_offset_mhz,
@@ -2232,16 +2291,16 @@ impl TuningService {
         curve: &FanCurve,
         zero_rpm: Option<bool>,
     ) -> Vec<String> {
-        let caps = self.capabilities();
-        if !caps.can_set_fan_speed {
-            return vec!["This card exposes no fan control.".into()];
-        }
-        let gpu = self.gpu();
         let mut a = Attempts::new("-");
         {
             let mut guard = lock(&self.inner.driver);
             let drv = &mut *guard;
-            write_fans(drv, &caps, gpu, mode, percent, per_fan, curve, &mut a);
+            let gpu = self.gpu();
+            let caps = self.state().caps.clone();
+            if !caps.can_set_fan_speed {
+                return vec!["This card exposes no fan control.".into()];
+            }
+            let written = write_fans(drv, &caps, gpu, mode, percent, per_fan, curve, &mut a);
             if let Some(z) = zero_rpm
                 && caps.can_set_zero_rpm
             {
@@ -2252,11 +2311,12 @@ impl TuningService {
             let mut st = self.state();
             if a.errors.is_empty()
                 && let Some(ap) = st.applied.as_mut()
+                && let Some(written) = written
             {
-                ap.fan_mode = mode;
-                ap.fixed_fan_percent = percent;
-                ap.fixed_fan_percents = per_fan.to_vec();
-                ap.fan_curve = curve.clone_config();
+                ap.fan_mode = written.mode;
+                ap.fixed_fan_percent = written.percent;
+                ap.fixed_fan_percents = written.per_fan;
+                ap.fan_curve = written.curve;
                 if let Some(z) = zero_rpm
                     && caps.can_set_zero_rpm
                 {
@@ -2270,15 +2330,17 @@ impl TuningService {
 
     /// What this run last wrote to the selected card's fans; `None` if it has not touched them.
     pub fn fan_settings(&self) -> Option<FanSettings> {
+        let drv = lock(&self.inner.driver);
         let gpu = self.gpu();
-        lock(&self.inner.driver).fans_set.get(&gpu).cloned()
+        drv.fans_set.get(&gpu).cloned()
     }
 
     /// This run has a card other than the selected one on a fixed duty or a software curve, which
     /// exit would hand back to the driver.
     pub fn drives_other_fans(&self) -> bool {
+        let drv = lock(&self.inner.driver);
         let gpu = self.gpu();
-        lock(&self.inner.driver).fans_set.iter().any(|(&g, f)| g != gpu && f.mode != FanMode::Auto)
+        drv.fans_set.iter().any(|(&g, f)| g != gpu && f.mode != FanMode::Auto)
     }
 
     /// Safety: on exit (or from a crash handler) hand fans back to the driver, so a fixed low fan
@@ -2288,11 +2350,11 @@ impl TuningService {
     /// Only for a curve *this* app runs. A driver-owned curve keeps running whether this process
     /// exists or not, and resetting it here threw away the user's fan settings on every exit.
     pub fn release_fan_control(&self) {
-        let selected = self.gpu();
-        let selected_caps = self.capabilities();
         let mut released = 0;
         {
             let mut drv = lock(&self.inner.driver);
+            let selected = self.gpu();
+            let selected_caps = self.state().caps.clone();
             drv.fan_curves.clear();
             let mut cards: Vec<usize> = std::mem::take(&mut drv.fans_set)
                 .into_iter()
@@ -2379,7 +2441,8 @@ impl TuningService {
 
     /// Start (or restart) the polling thread. Fails if a previous poll could not be stopped.
     pub fn start_polling(&self, interval_ms: u64) -> Result<()> {
-        self.stop_polling()?;
+        let mut slot = lock(&self.poll);
+        Self::stop_poller_locked(&mut slot, DEFAULT_STOP_TIMEOUT)?;
         let (cancel_tx, cancel_rx) = mpsc::channel::<PollSignal>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let inner = Arc::clone(&self.inner);
@@ -2392,7 +2455,7 @@ impl TuningService {
             })
             .map_err(|e| GpuError::context("Could not start polling", e))?;
         let thread_id = handle.thread().id();
-        *lock(&self.poll) = Some(Poller { cancel: cancel_tx, done: done_rx, handle: Some(handle), thread_id });
+        *slot = Some(Poller { cancel: cancel_tx, done: done_rx, handle: Some(handle), thread_id });
         Ok(())
     }
 
@@ -2405,6 +2468,10 @@ impl TuningService {
     /// the library is never unloaded under a stalled call) and a later stop can finish the job.
     pub fn stop_polling_timeout(&self, timeout: Duration) -> Result<()> {
         let mut slot = lock(&self.poll);
+        Self::stop_poller_locked(&mut slot, timeout)
+    }
+
+    fn stop_poller_locked(slot: &mut Option<Poller>, timeout: Duration) -> Result<()> {
         let Some(poller) = slot.as_mut() else { return Ok(()) };
         let _ = poller.cancel.send(PollSignal::Stop);
         if thread::current().id() == poller.thread_id {

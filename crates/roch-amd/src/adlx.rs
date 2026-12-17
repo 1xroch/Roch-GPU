@@ -73,8 +73,36 @@ fn ok(rc: i32) -> bool {
 }
 
 /// NUL-terminated UTF-16 for an interface name.
+#[cfg(test)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Compile-time NUL-terminated UTF-16 for an ASCII interface identifier.
+const fn wide_ascii<const N: usize>(bytes: &[u8]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < bytes.len() {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+const IID_METRICS_1: [u16; 17] = wide_ascii(b"IADLXGPUMetrics1");
+const IID_METRICS_2: [u16; 17] = wide_ascii(b"IADLXGPUMetrics2");
+const IID_METRICS_3: [u16; 17] = wide_ascii(b"IADLXGPUMetrics3");
+const IID_SUPPORT_1: [u16; 24] = wide_ascii(b"IADLXGPUMetricsSupport1");
+const IID_SUPPORT_2: [u16; 24] = wide_ascii(b"IADLXGPUMetricsSupport2");
+const IID_SUPPORT_3: [u16; 24] = wide_ascii(b"IADLXGPUMetricsSupport3");
+
+const METRIC_IIDS: [&[u16]; 3] = [&IID_METRICS_1, &IID_METRICS_2, &IID_METRICS_3];
+const SUPPORT_IIDS: [&[u16]; 3] = [&IID_SUPPORT_1, &IID_SUPPORT_2, &IID_SUPPORT_3];
+
+/// Cached per-adapter ADLX GPU handle and static supported-metric bitmask.
+struct CachedAdapter {
+    gpu: *mut c_void,
+    supported_mask: u32,
 }
 
 /// One ADLX metric: where its value and its support flag live in the vtables.
@@ -112,6 +140,7 @@ pub struct AdlxTelemetry {
     system: *mut c_void,
     mapping: *mut c_void,
     performance: *mut c_void,
+    adapters: HashMap<i32, Option<CachedAdapter>>,
     attempted: bool,
     owns_runtime: bool,
     disposed: bool,
@@ -155,6 +184,7 @@ impl AdlxTelemetry {
             system: null_mut(),
             mapping: null_mut(),
             performance: null_mut(),
+            adapters: HashMap::new(),
             attempted: false,
             owns_runtime: false,
             disposed: false,
@@ -210,9 +240,75 @@ impl AdlxTelemetry {
         }
     }
 
+    /// Resolve and cache the ADLX GPU handle and static support bitmask for `adapter`.
+    fn adapter_cache(&mut self, adapter: i32) -> Option<(*mut c_void, u32)> {
+        if let Some(entry) = self.adapters.get(&adapter) {
+            return entry.as_ref().map(|c| (c.gpu, c.supported_mask));
+        }
+        let mut gpu = null_mut();
+        let mut support = null_mut();
+        let mut acquired: Vec<*mut c_void> = Vec::new();
+        let mut mask = 0u32;
+        let mut ok_probe = false;
+        // SAFETY: `self.mapping` and `self.performance` are live ADLX interfaces.
+        unsafe {
+            'probe: {
+                // IADLMapping::GetADLXGPUFromAdlAdapterIndex
+                if !ok(slot::<MapGpu>(self.mapping, 1)(self.mapping, adapter, &mut gpu)) || gpu.is_null() {
+                    self.status = "ADLX adapter mapping unavailable".into();
+                    break 'probe;
+                }
+                // IADLXPerformanceMonitoringServices::GetSupportedGPUMetrics
+                if !ok(slot::<GpuObject>(self.performance, 21)(self.performance, gpu, &mut support))
+                    || support.is_null()
+                {
+                    self.status = "ADLX support query unavailable".into();
+                    break 'probe;
+                }
+                let mut support_ifaces: [*mut c_void; 4] = [support, null_mut(), null_mut(), null_mut()];
+                for (rev, iid) in SUPPORT_IIDS.iter().enumerate() {
+                    let mut si = null_mut();
+                    if ok(slot::<Query>(support, 2)(support, iid.as_ptr(), &mut si)) && !si.is_null() {
+                        support_ifaces[rev + 1] = si;
+                        acquired.push(si);
+                    }
+                }
+                for (idx, d) in Self::METRICS.iter().enumerate() {
+                    let si = support_ifaces[d.revision as usize];
+                    if si.is_null() {
+                        continue;
+                    }
+                    let mut enabled = 0u8;
+                    if ok(slot::<GetBool>(si, d.support_slot)(si, &mut enabled)) && enabled != 0 {
+                        mask |= 1u32 << idx;
+                    }
+                }
+                ok_probe = true;
+            }
+        }
+        for ptr in acquired {
+            release(ptr);
+        }
+        release(support);
+        if ok_probe {
+            self.adapters.insert(adapter, Some(CachedAdapter { gpu, supported_mask: mask }));
+            Some((gpu, mask))
+        } else {
+            release(gpu);
+            self.adapters.insert(adapter, None);
+            None
+        }
+    }
+
     /// Current metrics for one ADL adapter, keyed by [`Metric::key`]. Empty when ADLX is missing
     /// or anything along the way fails; [`status`](Self::status) says why.
     pub fn read(&mut self, context: *mut c_void, adapter: i32) -> HashMap<&'static str, f64> {
+        self.read_needed(context, adapter, u32::MAX)
+    }
+
+    /// Like [`Self::read`], querying only the metrics whose bit in `needed_mask` is set (and
+    /// skipping ADLX completely when none of the needed metrics are supported by this adapter).
+    pub fn read_needed(&mut self, context: *mut c_void, adapter: i32, needed_mask: u32) -> HashMap<&'static str, f64> {
         let mut readings = HashMap::new();
         if self.disposed {
             return readings;
@@ -225,26 +321,20 @@ impl AdlxTelemetry {
             return readings;
         }
 
-        let mut gpu = null_mut();
+        let Some((gpu, supported_mask)) = self.adapter_cache(adapter) else {
+            return readings;
+        };
+        let active_mask = supported_mask & needed_mask;
+        if active_mask == 0 {
+            self.status = "ADLX: 0 additional metrics needed".into();
+            return readings;
+        }
+
         let mut metrics = null_mut();
-        let mut support = null_mut();
         let mut acquired: Vec<*mut c_void> = Vec::new();
-        // SAFETY: every pointer dereferenced below is one ADLX just handed back non-null, and each
-        // slot type matches the C vtable declaration for that interface.
+        // SAFETY: `gpu` and `self.performance` are live ADLX interfaces; each slot matches the C vtable.
         unsafe {
             'body: {
-                // IADLMapping::GetADLXGPUFromAdlAdapterIndex
-                if !ok(slot::<MapGpu>(self.mapping, 1)(self.mapping, adapter, &mut gpu)) || gpu.is_null() {
-                    self.status = "ADLX adapter mapping unavailable".into();
-                    break 'body;
-                }
-                // IADLXPerformanceMonitoringServices::GetSupportedGPUMetrics
-                if !ok(slot::<GpuObject>(self.performance, 21)(self.performance, gpu, &mut support))
-                    || support.is_null()
-                {
-                    self.status = "ADLX support query unavailable".into();
-                    break 'body;
-                }
                 // IADLXPerformanceMonitoringServices::GetCurrentGPUMetrics
                 if !ok(slot::<GpuObject>(self.performance, 18)(self.performance, gpu, &mut metrics))
                     || metrics.is_null()
@@ -252,29 +342,29 @@ impl AdlxTelemetry {
                     self.status = "ADLX current metrics unavailable".into();
                     break 'body;
                 }
-                let mut metric_ifaces: HashMap<i32, *mut c_void> = HashMap::from([(0, metrics)]);
-                let mut support_ifaces: HashMap<i32, *mut c_void> = HashMap::from([(0, support)]);
-                for rev in 1..=3 {
-                    let mut mi = null_mut();
-                    let name = wide(&format!("IADLXGPUMetrics{rev}"));
-                    if ok(slot::<Query>(metrics, 2)(metrics, name.as_ptr(), &mut mi)) && !mi.is_null() {
-                        metric_ifaces.insert(rev, mi);
-                        acquired.push(mi);
-                    }
-                    let mut si = null_mut();
-                    let name = wide(&format!("IADLXGPUMetricsSupport{rev}"));
-                    if ok(slot::<Query>(support, 2)(support, name.as_ptr(), &mut si)) && !si.is_null() {
-                        support_ifaces.insert(rev, si);
-                        acquired.push(si);
+                let mut rev_needed = [false; 4];
+                for (idx, d) in Self::METRICS.iter().enumerate() {
+                    if active_mask & (1u32 << idx) != 0 {
+                        rev_needed[d.revision as usize] = true;
                     }
                 }
-                for d in &Self::METRICS {
-                    let (Some(&mi), Some(&si)) = (metric_ifaces.get(&d.revision), support_ifaces.get(&d.revision))
-                    else {
+                let mut metric_ifaces: [*mut c_void; 4] = [metrics, null_mut(), null_mut(), null_mut()];
+                for (rev, iid) in METRIC_IIDS.iter().enumerate() {
+                    if !rev_needed[rev + 1] {
                         continue;
-                    };
-                    let mut enabled = 0u8;
-                    if !ok(slot::<GetBool>(si, d.support_slot)(si, &mut enabled)) || enabled == 0 {
+                    }
+                    let mut mi = null_mut();
+                    if ok(slot::<Query>(metrics, 2)(metrics, iid.as_ptr(), &mut mi)) && !mi.is_null() {
+                        metric_ifaces[rev + 1] = mi;
+                        acquired.push(mi);
+                    }
+                }
+                for (idx, d) in Self::METRICS.iter().enumerate() {
+                    if active_mask & (1u32 << idx) == 0 {
+                        continue;
+                    }
+                    let mi = metric_ifaces[d.revision as usize];
+                    if mi.is_null() {
                         continue;
                     }
                     let (rc, value) = if d.integer {
@@ -297,18 +387,21 @@ impl AdlxTelemetry {
             release(ptr);
         }
         release(metrics);
-        release(support);
-        release(gpu);
         readings
     }
 
-    /// Release the performance service and shut the runtime down if this instance started it.
-    /// Permanent: a disposed instance never samples again.
+    /// Release cached adapter handles, the performance service, and shut the runtime down if this
+    /// instance started it. Permanent: a disposed instance never samples again.
     pub fn dispose(&mut self) {
         if self.disposed {
             return;
         }
         self.disposed = true;
+        for (_, cached) in self.adapters.drain() {
+            if let Some(c) = cached {
+                release(c.gpu);
+            }
+        }
         release(self.performance);
         self.performance = null_mut();
         // IADLXSystem and IADLMapping are runtime-owned (no Acquire/Release slots).

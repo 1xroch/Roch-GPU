@@ -18,6 +18,7 @@ use eframe::egui::{
     Ui, ViewportClass, ViewportId, pos2, vec2,
 };
 use roch_core::GpuTelemetry;
+#[cfg(test)]
 use roch_core::util::dotnet_custom;
 
 use super::{ChildChrome, Placement, Tap, WinCtx, content_frame};
@@ -41,7 +42,6 @@ pub struct MonitorWindow {
     /// When the running figures were last started from nothing.
     stats_since: Instant,
     last_stamp: Option<DateTime<Utc>>,
-    summary: [String; 3],
     elapsed: String,
 }
 
@@ -53,7 +53,6 @@ impl Default for MonitorWindow {
             table: None,
             stats_since: Instant::now(),
             last_stamp: None,
-            summary: ["—".into(), "—".into(), "—".into()],
             elapsed: "Waiting for sensors…".into(),
         }
     }
@@ -61,6 +60,7 @@ impl Default for MonitorWindow {
 
 /// `value.ToString(format) + " " + unit`, or an em dash for a reading the card does not give.
 /// The C# formats are the custom "0.0" and "0", which round exact ties away from zero.
+#[cfg(test)]
 fn summary(value: f64, unit: &str, decimals: usize) -> String {
     if value.is_finite() { format!("{} {unit}", dotnet_custom(value, decimals, decimals)) } else { "—".into() }
 }
@@ -106,7 +106,6 @@ impl MonitorWindow {
         self.table = None;
         self.stats_since = Instant::now();
         self.last_stamp = None;
-        self.summary = ["—".into(), "—".into(), "—".into()];
         self.elapsed = "Waiting for sensors…".into();
     }
 
@@ -135,8 +134,6 @@ impl MonitorWindow {
         let table =
             self.table.get_or_insert_with(|| TelemetryTable::new(t, &w.vm.caps, extra.keys().map(String::as_str)));
         table.add(t, Some(extra));
-        self.summary =
-            [summary(t.temperature_c, "°C", 1), summary(t.core_clock_mhz, "MHz", 0), summary(t.power_watts, "W", 1)];
         // The sensor count is added when drawn: it counts what the preferences leave visible.
         self.elapsed = hms(self.stats_since.elapsed().as_secs());
     }
@@ -251,8 +248,7 @@ impl MonitorWindow {
         let footer_h = 13.0 + 28.0;
         let body_h = (ui.available_height() - footer_h).max(40.0);
         let rows: &[TelemetryRow] = self.table.as_ref().map(TelemetryTable::rows).unwrap_or(&[]);
-        let hidden = hidden_keys(rows, &prefs.hidden_sensors, prefs.show_each_memory_chip);
-        let shown = (0..rows.len()).filter(|&i| !rows[i].is_header && row_visible(rows, i, &hidden)).count();
+        let (visible, shown) = visible_rows(rows, &prefs.hidden_sensors, prefs.show_each_memory_chip);
         ui.allocate_ui(vec2(ui.available_width(), body_h), |ui| {
             ui.set_min_height(body_h);
             ui.scope(|ui| {
@@ -261,11 +257,8 @@ impl MonitorWindow {
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
-                        for (index, row) in
-                            rows.iter().enumerate().filter(|(index, _)| row_visible(rows, *index, &hidden))
-                        {
-                            let _ = index;
-                            draw_row(ui, row, &p);
+                        for &(index, banded) in &visible {
+                            draw_row(ui, &rows[index], banded, &p);
                         }
                     });
             });
@@ -291,6 +284,7 @@ impl MonitorWindow {
                 {
                     if let Some(t) = &mut self.table {
                         t.reset_stats();
+                        self.elapsed = hms(0);
                     }
                     self.stats_since = Instant::now();
                 }
@@ -320,49 +314,74 @@ fn columns(r: Rect) -> [Rect; 5] {
     out
 }
 
-/// The sensor keys not to draw: the ones hidden in Settings, and each memory chip's own row unless
-/// asked for (the "Memory chips (hottest)" row stands for them).
-fn hidden_keys(rows: &[TelemetryRow], hidden: &[String], show_each_chip: bool) -> Vec<String> {
-    let mut out = hidden.to_vec();
-    if !show_each_chip {
-        out.extend(rows.iter().filter_map(|r| r.sensor_key()).filter(|k| is_memory_chip_key(k)).map(str::to_string));
-    }
-    out
+fn is_sensor_hidden(key: &str, hidden: &[String], show_each_chip: bool) -> bool {
+    (!show_each_chip && is_memory_chip_key(key)) || hidden.iter().any(|h| h == key)
 }
 
-/// Hide an empty group along with its last hidden sensor.
-fn row_visible(rows: &[TelemetryRow], index: usize, hidden: &[String]) -> bool {
-    let row = &rows[index];
-    if row.is_header {
-        rows[index + 1..]
-            .iter()
-            .take_while(|r| !r.is_header)
-            .any(|r| r.sensor_key().is_some_and(|key| !hidden.iter().any(|h| h == key)))
-    } else {
-        row.sensor_key().is_none_or(|key| !hidden.iter().any(|h| h == key))
+/// Visible `(row_index, is_banded)` pairs and the count of visible sensor rows, in a single pass
+/// with no string allocations. Hides empty groups and recomputes alternating shading on visible
+/// rows so hidden rows never break zebra banding.
+fn visible_rows(rows: &[TelemetryRow], hidden: &[String], show_each_chip: bool) -> (Vec<(usize, bool)>, usize) {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut shown_sensors = 0usize;
+    let mut i = 0usize;
+    while i < rows.len() {
+        if rows[i].is_header {
+            let header_pos = out.len();
+            out.push((i, false));
+            let mut group_sensors = 0usize;
+            i += 1;
+            while i < rows.len() && !rows[i].is_header {
+                let visible = rows[i].sensor_key().is_none_or(|k| !is_sensor_hidden(k, hidden, show_each_chip));
+                if visible {
+                    out.push((i, group_sensors % 2 == 1));
+                    group_sensors += 1;
+                }
+                i += 1;
+            }
+            if group_sensors == 0 {
+                out.truncate(header_pos);
+            } else {
+                shown_sensors += group_sensors;
+            }
+        } else {
+            let visible = rows[i].sensor_key().is_none_or(|k| !is_sensor_hidden(k, hidden, show_each_chip));
+            if visible {
+                out.push((i, shown_sensors % 2 == 1));
+                shown_sensors += 1;
+            }
+            i += 1;
+        }
     }
+    (out, shown_sensors)
 }
-fn draw_row(ui: &mut Ui, row: &TelemetryRow, p: &Palette) {
+
+fn draw_row(ui: &mut Ui, row: &TelemetryRow, banded: bool, p: &Palette) {
     let width = ui.available_width();
     if row.is_header {
         // A group title: brand bar on the left, bold, spanning every column.
         ui.add_space(14.0);
         let (r, _) = ui.allocate_exact_size(vec2(width, theme::pitch(15.0 + 4.0)), Sense::hover());
-        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(2.0, r.height())), CornerRadius::ZERO, p.brand);
-        ui.painter().text(
-            pos2(r.left() + 2.0 + 8.0, r.center().y),
-            Align2::LEFT_CENTER,
-            &row.name,
-            theme::bold(BODY),
-            p.text,
-        );
+        if ui.is_rect_visible(r) {
+            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(2.0, r.height())), CornerRadius::ZERO, p.brand);
+            ui.painter().text(
+                pos2(r.left() + 2.0 + 8.0, r.center().y),
+                Align2::LEFT_CENTER,
+                &row.name,
+                theme::bold(BODY),
+                p.text,
+            );
+        }
         ui.add_space(5.0);
         return;
     }
     let (r, resp) = ui.allocate_exact_size(vec2(width, theme::pitch(15.0 + 12.0)), Sense::hover());
+    if !ui.is_rect_visible(r) {
+        return;
+    }
     let fill = if resp.hovered() {
         p.title_hover
-    } else if row.is_banded {
+    } else if banded {
         p.highlight
     } else {
         Color32::TRANSPARENT
@@ -370,8 +389,10 @@ fn draw_row(ui: &mut Ui, row: &TelemetryRow, p: &Palette) {
     ui.painter().rect_filled(r, theme::radius(3), fill);
     let cols = columns(r);
     let painter = ui.painter();
+    let regular = theme::regular(BODY);
+    let bold = theme::bold(BODY);
     // The name is clipped with an ellipsis and spelled out in full on hover.
-    let mut job = egui::text::LayoutJob::simple_singleline(row.name.clone(), theme::regular(BODY), p.text);
+    let mut job = egui::text::LayoutJob::simple_singleline(row.name.clone(), regular.clone(), p.text);
     job.wrap.max_width = cols[0].width() - 16.0;
     job.wrap.max_rows = 1;
     job.wrap.overflow_character = Some('…');
@@ -379,7 +400,7 @@ fn draw_row(ui: &mut Ui, row: &TelemetryRow, p: &Palette) {
     painter.galley(pos2(cols[0].left() + 8.0, r.center().y - galley.size().y / 2.0), galley, p.text);
     let figures = [(&row.current, true), (&row.minimum, false), (&row.maximum, false), (&row.average, false)];
     for (c, (text, current)) in cols[1..].iter().zip(figures) {
-        let (font, color) = if current { (theme::bold(BODY), p.accent) } else { (theme::regular(BODY), p.text) };
+        let (font, color) = if current { (bold.clone(), p.accent) } else { (regular.clone(), p.text) };
         painter.text(pos2(c.right() - 8.0, c.center().y), Align2::RIGHT_CENTER, text, font, color);
     }
     if resp.hover_pos().is_some_and(|at| cols[0].contains(at)) {
@@ -471,8 +492,7 @@ mod tests {
         table.add(&sample, None);
         let rows = table.rows();
         let shown = |each: bool| -> Vec<String> {
-            let hidden = hidden_keys(rows, &[], each);
-            (0..rows.len()).filter(|&i| row_visible(rows, i, &hidden)).map(|i| rows[i].name.clone()).collect()
+            visible_rows(rows, &[], each).0.into_iter().map(|(i, _)| rows[i].name.clone()).collect()
         };
         let off = shown(false);
         assert!(off.iter().any(|n| n == "Memory chips (hottest)"));
@@ -487,14 +507,11 @@ mod tests {
         let table = TelemetryTable::new(&GpuTelemetry::default(), &roch_core::GpuCapabilities::default(), []);
         let rows = table.rows();
         let hidden: Vec<String> = rows.iter().filter_map(|row| row.sensor_key()).map(str::to_string).collect();
-        assert!((0..rows.len()).all(|i| !row_visible(rows, i, &hidden)));
+        assert!(visible_rows(rows, &hidden, true).0.is_empty());
         let except_temperature: Vec<String> = hidden.into_iter().filter(|key| key != "temp").collect();
-        let visible: Vec<&str> = rows
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| row_visible(rows, *i, &except_temperature))
-            .map(|(_, row)| row.name.as_str())
-            .collect();
+        let (vis, count) = visible_rows(rows, &except_temperature, true);
+        let visible: Vec<&str> = vis.into_iter().map(|(i, _)| rows[i].name.as_str()).collect();
+        assert_eq!(count, 1);
         assert_eq!(visible, ["TEMPERATURES", "GPU"]);
     }
 }

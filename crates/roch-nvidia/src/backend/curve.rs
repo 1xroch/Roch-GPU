@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use roch_core::util::clamp_i32;
 use roch_core::{GpuError, Result, VfCurveSample};
 
-use super::{Fail, MIN_LOCKABLE_MHZ, NvidiaBackend};
+use super::{Fail, MIN_LOCKABLE_MHZ, MaskKind, NvidiaBackend};
 use crate::nvapi::{self, ClockBoostLock, GpuHandle, NvError, NvResult};
 use crate::nvml;
 use crate::private;
@@ -71,31 +71,45 @@ impl NvidiaBackend {
         best
     }
 
-    /// Live curve, read with the widest layout the driver accepts.
+    /// Live curve, read with the widest layout the driver accepts, keeping hardware slot alignment
+    /// and full `(µV, kHz)` precision (empty slots stay `(0, 0)` so indices match the delta table).
     pub(super) fn read_effective_curve(&mut self, gpu: usize, g: GpuHandle) -> NvResult<Vec<VfPoint>> {
         let (entries, ver) = self.curve_layout(gpu, g);
         let mask = self.curve_mask(gpu, g);
-        let (status, pts) = private::read_curve_raw(g, &mask, entries, ver);
+        let (status, pts) = private::read_curve_raw_slots(g, &mask, entries, ver);
         if status == 0 && !pts.is_empty() {
-            return Ok(pts
-                .iter()
-                .map(|&(mv, mhz)| VfPoint::new(mv.wrapping_mul(1000) as u32, mhz.wrapping_mul(1000)))
-                .collect());
+            return Ok(pts.into_iter().map(|(uv, khz)| VfPoint::new(uv, khz)).collect());
+        }
+
+        fn align_slots(iter: impl Iterator<Item = (u32, i32)>) -> Vec<VfPoint> {
+            let mut out = Vec::new();
+            let mut last_uv = 0u32;
+            for (uv, khz) in iter {
+                if uv == 0 || khz <= 0 {
+                    out.push(VfPoint::default());
+                    continue;
+                }
+                if uv < last_uv {
+                    break;
+                }
+                last_uv = uv;
+                out.push(VfPoint::new(uv, khz));
+            }
+            while out.last().is_some_and(|p| p.voltage_uv == 0 && p.frequency_khz == 0) {
+                out.pop();
+            }
+            out
         }
 
         let raw = private::read_curve(g, &mask);
         if raw.iter().any(|p| p.0 > 0 && p.1 > 0) {
-            return Ok(raw.iter().filter(|p| p.0 > 0 && p.1 > 0).map(|&(uv, khz)| VfPoint::new(uv, khz)).collect());
+            return Ok(align_slots(raw.into_iter()));
         }
 
         // Last resort, through the wrapper's typed call. Both regions again: its "memory" entries
         // carry the tail of the GPU curve on cards with more than 80 points, so reading only the
         // first array would hand back a curve that stops 145 mV short on a 4070 Ti.
-        Ok(nvapi::vfp_curve_entries(g)?
-            .iter()
-            .filter(|e| e.voltage_uv > 0 && e.frequency_khz > 0)
-            .map(|e| VfPoint::new(e.voltage_uv, e.frequency_khz as i32))
-            .collect())
+        Ok(align_slots(nvapi::vfp_curve_entries(g)?.into_iter().map(|e| (e.voltage_uv, e.frequency_khz as i32))))
     }
 
     fn read_curve_deltas(&mut self, gpu: usize, g: GpuHandle, count: usize) -> Vec<i32> {
@@ -167,16 +181,23 @@ impl NvidiaBackend {
         }
 
         if target_mv <= 0 {
+            let prior = self.clock_lock_of(gpu);
+            let had_nvml_cap = prior.nvml_cap_mhz > 0;
             let nvml_err = self.clear_nvml_clock_cap(gpu);
-            let recipe = self.clock_lock_of(gpu).lock_recipe.unwrap_or(0);
-            // Not swallowed: the C# let a failed unlock propagate before the mechanism is cleared.
-            self.try_write_boost_lock(g, 0, recipe)?;
-            self.voltage_lock_mechanism = "none".into();
+            let recipe = prior.lock_recipe.unwrap_or(0);
+            if prior.prefer_nvml || had_nvml_cap {
+                // On cards using NVML for the cap, the private boost lock may be unsupported; try
+                // clearing it best-effort without masking NVML's result.
+                let _ = self.try_write_boost_lock(g, 0, recipe);
+            } else {
+                self.try_write_boost_lock(g, 0, recipe)?;
+            }
             if let Some(e) = nvml_err
                 && self.clock_lock_of(gpu).nvml_cap_mhz > 0
             {
                 return Err(GpuError::new(format!("Failed to release the clock cap: {e}")));
             }
+            self.voltage_lock_mechanism = "none".into();
             return Ok(());
         }
 
@@ -241,6 +262,7 @@ impl NvidiaBackend {
         let lock = self.clock_lock(gpu);
         lock.nvml_cap_mhz = mhz;
         lock.nvml_cap_voltage_mv = target_mv;
+        lock.epoch = nvml::session_epoch();
         lock.prefer_nvml = true; // don't re-probe four unverifiable NVAPI writes on every apply
         // Only one lever should hold the cap, and this is the one that just proved it works.
         let _ = self.try_write_boost_lock(g, 0, 0);
@@ -359,6 +381,7 @@ impl NvidiaBackend {
     /// The voltage the core is currently capped to, or 0 when uncapped. NVML exposes no getter for
     /// the locked range, so a cap we applied through it is tracked in-process.
     pub(super) fn read_voltage_lock_mv_impl(&mut self, gpu: usize) -> i32 {
+        self.forget_lock_across_driver_reset();
         let Ok(g) = self.gpu(gpu) else { return 0 };
         let mv = read_boost_lock_mv(g);
         if mv > 0 {
@@ -394,18 +417,45 @@ impl NvidiaBackend {
 
         let targeted: Vec<usize> = (0..deltas.len()).filter(|&i| deltas[i] != 0).collect();
 
-        // Clearing the table can't be verified by "did anything move" — use what is known to work.
+        let curve_mask = self.curve_mask(gpu, g);
+        let resolve_mask = |kind: MaskKind, clearing: bool| -> [u32; 4] {
+            match kind {
+                MaskKind::CurveMask => curve_mask,
+                MaskKind::Mask103 => private::MASK_103,
+                // When clearing all deltas, an active-deltas mask would be all zeroes; fall back to
+                // the card's curve mask so every point is actually cleared.
+                MaskKind::ActiveDeltas => {
+                    if clearing {
+                        curve_mask
+                    } else {
+                        private::mask_for(deltas)
+                    }
+                }
+                MaskKind::FullMask => private::FULL_MASK,
+            }
+        };
+
+        // Clearing the table can't be verified by "did anything move" — use what is known to work,
+        // trying full/curve masks and failing if every clear attempt is rejected.
         if targeted.is_empty() {
-            let (m0, f0) = match self.write_recipe.get(&gpu) {
-                Some(r) => *r,
-                None => (self.curve_mask(gpu, g), None),
-            };
+            let (kind0, f0) = self.write_recipe.get(&gpu).copied().unwrap_or((MaskKind::CurveMask, None));
+            let m0 = resolve_mask(kind0, true);
             if private::write_deltas_raw(g, &m0, entries, ver, deltas, f0) == 0 {
                 return Ok(());
             }
-            let mask = self.curve_mask(gpu, g);
-            private::write_deltas(g, &mask, deltas);
-            return Ok(());
+            if m0 != curve_mask && private::write_deltas_raw(g, &curve_mask, entries, ver, deltas, f0) == 0 {
+                return Ok(());
+            }
+            if private::write_deltas_raw(g, &private::FULL_MASK, entries, ver, deltas, None) == 0 {
+                return Ok(());
+            }
+            let legacy_status = private::write_deltas(g, &curve_mask, deltas);
+            if legacy_status == 0 {
+                return Ok(());
+            }
+            return Err(Fail::Gpu(GpuError::new(format!(
+                "Failed to clear V/F curve deltas (status {legacy_status})."
+            ))));
         }
 
         let before = self.read_effective_curve(gpu, g)?;
@@ -415,25 +465,27 @@ impl NvidiaBackend {
         // as 80 entries followed by two arrays of bare ints. It is one flat run of 36-byte entries,
         // so those points were written into the middle of entry 80's record and the driver refused
         // the whole call. With the offsets right nothing is left to select (8 cycles, not 32).
-        let mut recipes: Vec<([u32; 4], Option<i32>)> = Vec::new();
+        let mut recipes: Vec<(MaskKind, Option<i32>)> = Vec::new();
         if let Some(r) = self.write_recipe.get(&gpu) {
             recipes.push(*r);
         }
-        let curve_mask = self.curve_mask(gpu, g);
-        for mask in [curve_mask, private::MASK_103, private::mask_for(deltas), private::FULL_MASK] {
+        for kind in [MaskKind::CurveMask, MaskKind::Mask103, MaskKind::ActiveDeltas, MaskKind::FullMask] {
             for flag in [None, Some(1)] {
-                recipes.push((mask, flag));
+                if !recipes.contains(&(kind, flag)) {
+                    recipes.push((kind, flag));
+                }
             }
         }
 
-        for (mask, flag) in recipes {
+        for (kind, flag) in recipes {
+            let mask = resolve_mask(kind, false);
             if private::write_deltas_raw(g, &mask, entries, ver, deltas, flag) != 0 {
                 continue;
             }
             if !self.curve_moved(gpu, g, &before, &targeted)? {
                 continue;
             }
-            self.write_recipe.insert(gpu, (mask, flag));
+            self.write_recipe.insert(gpu, (kind, flag));
             return Ok(());
         }
 

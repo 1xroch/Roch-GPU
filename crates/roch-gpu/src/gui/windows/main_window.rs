@@ -65,7 +65,7 @@ pub fn show(ui: &mut Ui, vm: &mut MainViewModel, icon: Option<&TextureHandle>, a
         .show(&mut child, |child| {
             child.set_min_width(width() - 16.0);
             let top = child.cursor().top();
-            header(child, vm, actions);
+            header(child, vm, &prefs, actions);
             for panel in &prefs.panels {
                 if !panel.visible {
                     continue;
@@ -80,14 +80,14 @@ pub fn show(ui: &mut Ui, vm: &mut MainViewModel, icon: Option<&TextureHandle>, a
 
             // The elastic gap: the Apply panel and the footer sit at the bottom of a window that is at
             // least MIN_HEIGHT tall, as in the WPF grid's star row.
-            let bottom_h = measure_bottom(child, vm);
-            let natural = (controls_bottom - top) + bottom_h;
+            let footer_layout = measure_bottom(child, vm, &prefs);
+            let natural = (controls_bottom - top) + footer_layout.total_h;
             let available = full.height() - TITLE_H - 16.0;
             if available > natural {
                 child.add_space(available - natural);
             }
             apply_panel(child, vm);
-            footer(child, vm, actions);
+            footer(child, vm, &prefs, footer_layout, actions);
             natural
         })
         .inner;
@@ -121,7 +121,7 @@ fn title_bar(ui: &mut Ui, rect: Rect, icon: Option<&TextureHandle>, actions: &mu
     }
 }
 
-fn header(ui: &mut Ui, vm: &MainViewModel, actions: &mut Vec<MainAction>) {
+fn header(ui: &mut Ui, vm: &MainViewModel, prefs: &crate::gui::preferences::Prefs, actions: &mut Vec<MainAction>) {
     let p = pal(ui.ctx());
     // Panel Padding="6,0,6,7".
     egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 6, top: 0, bottom: 7 }).show(ui, |ui| {
@@ -184,7 +184,7 @@ fn header(ui: &mut Ui, vm: &MainViewModel, actions: &mut Vec<MainAction>) {
                 }
             });
         });
-        if crate::gui::preferences::current(ui.ctx()).show_gpu_details {
+        if prefs.show_gpu_details {
             widgets::info_line(ui, &vm.bios_line());
             widgets::info_line(ui, &vm.pcie_bus_line());
             widgets::info_line(ui, &vm.resizable_bar_line());
@@ -198,11 +198,11 @@ fn header(ui: &mut Ui, vm: &MainViewModel, actions: &mut Vec<MainAction>) {
 
 /// One Afterburner-style row: label (180) | ◀ slider ▶ | value box (88 column).
 fn slider_row(ui: &mut Ui, vm: &mut MainViewModel, label: &str, f: Field, enabled: bool, margin_y: f32) {
-    slider_row_with_tip(ui, vm, label, f, enabled, margin_y, None);
+    slider_row_with_tip(ui, vm, label, f, enabled, margin_y, false);
 }
 
-/// [`slider_row`] with a tooltip on the label too. A label too wide for its column breaks before
-/// its parenthesis onto a second line.
+/// [`slider_row`] with an optional tooltip on the label too (built lazily from `vm.range_text(f)`).
+/// A label too wide for its column breaks before its parenthesis onto a second line.
 fn slider_row_with_tip(
     ui: &mut Ui,
     vm: &mut MainViewModel,
@@ -210,45 +210,46 @@ fn slider_row_with_tip(
     f: Field,
     enabled: bool,
     margin_y: f32,
-    label_tip: Option<&str>,
+    tip_on_label: bool,
 ) {
     ui.add_space(margin_y);
     let w = ui.available_width();
-    ui.allocate_ui_with_layout(vec2(w, theme::pitch(30.0)), Layout::left_to_right(Align::Center), |ui| {
+    let tf = theme::text_factor();
+    let row_h = theme::pitch(30.0);
+    let p = pal(ui.ctx());
+    let color = if enabled { p.text } else { p.muted };
+    ui.allocate_ui_with_layout(vec2(w, row_h), Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let (r, resp) = ui.allocate_exact_size(vec2(180.0 * theme::text_factor(), theme::pitch(30.0)), Sense::hover());
-        let color = if enabled { pal(ui.ctx()).text } else { pal(ui.ctx()).muted };
-        let wide = ui.painter().layout_no_wrap(label.to_string(), theme::bold(BODY), color).size().x > r.width() - 4.0;
-        let text = if wide { label.replacen(" (", "\n(", 1) } else { label.to_string() };
-        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, theme::bold(BODY), color);
-        if let Some(tip) = label_tip {
-            resp.on_hover_text(tip);
+        let (r, resp) = ui.allocate_exact_size(vec2(180.0 * tf, row_h), Sense::hover());
+        let font = theme::bold(BODY);
+        let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), color);
+        if galley.size().x > r.width() - 4.0 {
+            let wrapped = label.replacen(" (", "\n(", 1);
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, wrapped, font, color);
+        } else {
+            ui.painter().galley(pos2(r.left(), r.center().y - galley.size().y / 2.0), galley, color);
+        }
+        if tip_on_label {
+            resp.on_hover_ui(|ui| {
+                ui.label(vm.range_text(f));
+            });
         }
         ui.add_space(8.0);
-        let slider_w = w - (180.0 + VALUE_COL_W) * theme::text_factor() - 8.0 - 18.0;
+        let slider_w = w - (180.0 + VALUE_COL_W) * tf - 8.0 - 18.0;
         widgets::nudged_slider(ui, vm, f, slider_w, enabled, false);
         ui.add_space(18.0);
-        ui.allocate_ui_with_layout(
-            vec2(VALUE_COL_W * theme::text_factor(), theme::pitch(30.0)),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                let tip = vm.range_text(f);
-                widgets::value_box(ui, vm, f, vec2(VALUE_BOX_W * theme::text_factor(), theme::pitch(30.0)), enabled)
-                    .on_hover_text(tip);
-                let unit = vm.field_unit(f);
-                if !unit.is_empty() {
-                    ui.add_space(5.0);
-                    let color = if enabled { pal(ui.ctx()).text } else { pal(ui.ctx()).muted };
-                    ui.allocate_ui_with_layout(
-                        vec2(UNIT_COL_W * theme::text_factor(), theme::pitch(30.0)),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(RichText::new(unit).font(theme::regular(BODY)).color(color));
-                        },
-                    );
-                }
-            },
-        );
+        ui.allocate_ui_with_layout(vec2(VALUE_COL_W * tf, row_h), Layout::left_to_right(Align::Center), |ui| {
+            widgets::value_box(ui, vm, f, vec2(VALUE_BOX_W * tf, row_h), enabled).on_hover_ui(|ui| {
+                ui.label(vm.range_text(f));
+            });
+            let unit = vm.field_unit(f);
+            if !unit.is_empty() {
+                ui.add_space(5.0);
+                ui.allocate_ui_with_layout(vec2(UNIT_COL_W * tf, row_h), Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new(unit).font(theme::regular(BODY)).color(color));
+                });
+            }
+        });
     });
     ui.add_space(margin_y);
 }
@@ -327,8 +328,7 @@ fn sliders(ui: &mut Ui, vm: &mut MainViewModel, actions: &mut Vec<MainAction>) {
                 slider_row(ui, vm, &label, Field::TempLimit, !busy, 12.0);
             } else if vm.has_soft_temp_limit() {
                 // Where the hardware limit would be, for a driver that has none (RTX 50).
-                let tip = vm.soft_temp_range_text();
-                slider_row_with_tip(ui, vm, vm.soft_temp_label(), Field::SoftTempLimit, !busy, 12.0, Some(&tip));
+                slider_row_with_tip(ui, vm, vm.soft_temp_label(), Field::SoftTempLimit, !busy, 12.0, true);
             }
             if vm.has_memory_timing() {
                 memory_timing(ui, vm);
@@ -348,11 +348,14 @@ fn intel_clock_range(ui: &mut Ui, vm: &mut MainViewModel, busy: bool) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label("Minimum");
-        let tip = vm.clock_lock_range_text();
-        widgets::value_box(ui, vm, Field::ClockLockMin, vec2(80.0, 22.0), enabled).on_hover_text(&tip);
+        widgets::value_box(ui, vm, Field::ClockLockMin, vec2(80.0, 22.0), enabled).on_hover_ui(|ui| {
+            ui.label(vm.clock_lock_range_text());
+        });
         ui.add_space(8.0);
         ui.label("Maximum");
-        widgets::value_box(ui, vm, Field::ClockLockMax, vec2(80.0, 22.0), enabled).on_hover_text(&tip);
+        widgets::value_box(ui, vm, Field::ClockLockMax, vec2(80.0, 22.0), enabled).on_hover_ui(|ui| {
+            ui.label(vm.clock_lock_range_text());
+        });
         ui.add_space(5.0);
         let color = if enabled { pal(ui.ctx()).text } else { pal(ui.ctx()).muted };
         ui.label(RichText::new("MHz").font(theme::regular(BODY)).color(color));
@@ -367,9 +370,9 @@ fn memory_timing(ui: &mut Ui, vm: &mut MainViewModel) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Memory Timing").font(theme::bold(BODY)));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let options = vm.memory_timing_options().to_vec();
             let mut idx = vm.memory_timing_index();
-            let current = options.get(idx.max(0) as usize).cloned().unwrap_or_default();
+            let options = vm.memory_timing_options();
+            let current = options.get(idx.max(0) as usize).map(String::as_str).unwrap_or("");
             egui::ComboBox::from_id_salt("memory_timing").width(230.0).selected_text(current).show_ui(ui, |ui| {
                 for (i, o) in options.iter().enumerate() {
                     ui.selectable_value(&mut idx, i as i32, o);
@@ -400,17 +403,30 @@ fn profile_bar(ui: &mut Ui, vm: &mut MainViewModel, actions: &mut Vec<MainAction
                     let (r, _) =
                         ui.allocate_exact_size(vec2(56.0 * theme::text_factor(), theme::pitch(34.0)), Sense::hover());
                     ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "PROFILE", theme::bold(BODY), p.text);
-                    for slot in vm.slots().to_vec() {
+                    let mut clicked_slot = None;
+                    for slot in vm.slots() {
                         let kind = ButtonKind::Slot { occupied: slot.occupied, active: slot.is_active };
-                        let resp = widgets::button(ui, &slot.label(), kind, vec2(48.0, 34.0), !busy, true)
-                            .on_hover_text(slot.tip());
+                        let label = match slot.number {
+                            1 => "1",
+                            2 => "2",
+                            3 => "3",
+                            4 => "4",
+                            5 => "5",
+                            _ => "",
+                        };
+                        let resp = widgets::button(ui, label, kind, vec2(48.0, 34.0), !busy, true).on_hover_ui(|ui| {
+                            ui.label(slot.tip());
+                        });
                         if resp.clicked() {
-                            vm.on_slot_clicked(slot.number);
+                            clicked_slot = Some(slot.number);
                         }
                         if resp.secondary_clicked() && slot.occupied && !busy {
                             actions.push(MainAction::ConfirmClearSlot(slot.number));
                         }
                         ui.add_space(4.0);
+                    }
+                    if let Some(n) = clicked_slot {
+                        vm.on_slot_clicked(n);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let armed = vm.save_armed();
@@ -470,18 +486,25 @@ fn profile_bar(ui: &mut Ui, vm: &mut MainViewModel, actions: &mut Vec<MainAction
     });
 }
 
-fn measure_bottom(ui: &mut Ui, vm: &MainViewModel) -> f32 {
+struct FooterLayout {
+    total_h: f32,
+    overflow: Option<String>,
+}
+
+fn measure_bottom(ui: &mut Ui, vm: &MainViewModel, prefs: &crate::gui::preferences::Prefs) -> FooterLayout {
     // Apply panel: margin 12 + padding 6+6 + button 42 (+ the pending line), then the footer block.
     let pending = if vm.pending_changes() { 6.0 + theme::pitch(15.0) } else { 0.0 };
     let w = footer_inner_width(ui);
     let error = if vm.status_is_error { wrapped_height(ui, &vm.status, w) } else { 0.0 };
-    let prefs = crate::gui::preferences::current(ui.ctx());
     let summary = if prefs.show_applied_summary { summary_height(ui, vm, w) + SUMMARY_GAP } else { 0.0 };
-    let status = match status_overflow(ui, vm, prefs.show_footer_links, w) {
-        Some(text) => wrapped_height(ui, &text, w),
+    let overflow = status_overflow(ui, vm, prefs.show_footer_links, w);
+    let status = match &overflow {
+        Some(text) => wrapped_height(ui, text, w),
         None => 0.0,
     };
-    12.0 + 12.0 + theme::pitch(42.0) + pending + 6.0 + error + summary + theme::pitch(24.0) + status + 6.0
+    let total_h =
+        12.0 + 12.0 + theme::pitch(42.0) + pending + 6.0 + error + summary + theme::pitch(24.0) + status + 6.0;
+    FooterLayout { total_h, overflow }
 }
 
 /// Side padding of the footer block, matching the Apply panel above it so the text lines up.
@@ -566,10 +589,15 @@ fn apply_panel(ui: &mut Ui, vm: &mut MainViewModel) {
     });
 }
 
-fn footer(ui: &mut Ui, vm: &MainViewModel, actions: &mut Vec<MainAction>) {
+fn footer(
+    ui: &mut Ui,
+    vm: &MainViewModel,
+    prefs: &crate::gui::preferences::Prefs,
+    layout: FooterLayout,
+    actions: &mut Vec<MainAction>,
+) {
     let p = pal(ui.ctx());
     ui.add_space(6.0);
-    let prefs = crate::gui::preferences::current(ui.ctx());
     let pad = FOOTER_PAD_X as i8;
     egui::Frame::new().inner_margin(egui::Margin { left: pad, right: pad, top: 0, bottom: 6 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -591,7 +619,7 @@ fn footer(ui: &mut Ui, vm: &MainViewModel, actions: &mut Vec<MainAction>) {
             ui.add_space(SUMMARY_GAP);
         }
 
-        let overflow = status_overflow(ui, vm, prefs.show_footer_links, w);
+        let overflow = layout.overflow;
         let status = footer_status(vm);
         let color = if vm.status_is_error && vm.busy_label().is_none() { p.danger } else { p.text };
 

@@ -22,7 +22,7 @@ use roch_core::{GpuCapabilities, VfCurveSample, VoltageControlStyle};
 use super::{ChildChrome, Placement, Tap, WinCtx, content_frame};
 use crate::gui::theme::{self, BODY, pal};
 use crate::gui::vf_editor::{self, VfEditor, VfGeom, VfKey};
-use crate::gui::view_model::{Field, MainViewModel};
+use crate::gui::view_model::{Field, MainViewModel, Readback};
 use crate::gui::widgets::{self, ButtonKind};
 
 const DOUBLE_CLICK_S: f64 = 0.3;
@@ -45,6 +45,8 @@ enum CurveMsg {
     Cap(i32),
     /// Apply's read-back: what the driver really took (it snaps to its own grid).
     Points(Vec<VfCurveSample>),
+    /// Reset succeeded on the card: return the editor's points to stock.
+    ResetToStock,
     Say(String, bool),
 }
 
@@ -102,6 +104,7 @@ pub struct CurveWindow {
     status: String,
     status_error: bool,
     last_press: Option<(f64, egui::Pos2)>,
+    last_drag_mods: egui::Modifiers,
 }
 
 impl CurveWindow {
@@ -164,6 +167,7 @@ impl CurveWindow {
                 }
                 CurveMsg::Cap(mv) => self.editor.set_voltage_cap(mv),
                 CurveMsg::Points(pts) => self.editor.set_points(&pts),
+                CurveMsg::ResetToStock => self.editor.reset_to_stock(),
                 CurveMsg::Say(text, err) => self.say(text, err),
             }
         }
@@ -225,7 +229,7 @@ impl CurveWindow {
                     .margin(egui::Margin::symmetric(4, 3))
                     .background_color(p.panel_alt)
                     .desired_width(52.0);
-                let resp = ui.add_sized(vec2(60.0, 22.0), edit);
+                let resp = ui.add_enabled_ui(!busy, |ui| ui.add_sized(vec2(60.0, 22.0), edit)).inner;
                 if resp.gained_focus()
                     && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id)
                 {
@@ -263,7 +267,7 @@ impl CurveWindow {
                         self.reset_clicked(w.vm, &caps);
                     }
                     ui.add_space(6.0);
-                    if tool_button(ui, "Reload from GPU", ButtonKind::Normal, 12.0, true).clicked()
+                    if tool_button(ui, "Reload from GPU", ButtonKind::Normal, 12.0, !busy).clicked()
                         && let Some(tap) = &self.tap
                     {
                         tap.spawn(|svc| CurveMsg::Loaded { read: Box::new(read_curve(svc)), note: None });
@@ -281,7 +285,7 @@ impl CurveWindow {
         let editor_h = (ui.available_height() - status_h - 10.0).max(80.0);
         egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             let size = vec2(ui.available_width(), editor_h - 20.0);
-            let changed = self.curve_editor(ui, size);
+            let changed = self.curve_editor(ui, size, !busy);
             if changed && let Some(s) = self.editor.edit_status() {
                 self.say(s, false);
             }
@@ -324,12 +328,13 @@ impl CurveWindow {
             let Some(tx) = self.tap.as_ref().map(Tap::sender) else { return };
             vm.queue_custom("Setting voltage cap…", move |sh| {
                 let result = sh.service.set_voltage_lock(mv);
+                let readback = (result.is_ok() && sh.service.applied_profile().is_some()).then(|| Readback::gather(sh));
                 Box::new(move |vm: &mut MainViewModel| match result {
                     Ok(()) => {
                         // The editor draws everything above the cap flat without touching the
                         // stored points, so Remove flatten can reveal the exact curve again.
                         let _ = tx.send(CurveMsg::Cap(mv));
-                        vm.sync_from_card(Field::TargetVoltage, mv); // and the main window, which saves it
+                        vm.sync_from_card_with_readback(Field::TargetVoltage, mv, readback); // and the main window, which saves it
                         let _ = tx.send(CurveMsg::Say(
                             format!("Voltage capped at {mv} mV — applied to the GPU now. Check the live voltage."),
                             false,
@@ -374,6 +379,8 @@ impl CurveWindow {
                 }
                 Ok(Some(before))
             })();
+            let readback =
+                (matches!(result, Ok(Some(_))) && sh.service.applied_profile().is_some()).then(|| Readback::gather(sh));
             Box::new(move |vm: &mut MainViewModel| {
                 let msg = match result {
                     Ok(None) => CurveMsg::Say("No active voltage flatten to remove.".into(), false),
@@ -382,7 +389,7 @@ impl CurveWindow {
                         // At the reachable ceiling the profile serialises this as "no cap", so a
                         // later Apply cannot quietly restore the flatten just removed.
                         let ceiling = vm.reachable_ceiling_mv();
-                        vm.sync_from_card(Field::TargetVoltage, ceiling);
+                        vm.sync_from_card_with_readback(Field::TargetVoltage, ceiling, readback);
                         CurveMsg::Say(
                             format!("Voltage flatten removed (was {before} mV). The underlying curve is unchanged."),
                             false,
@@ -396,23 +403,22 @@ impl CurveWindow {
     }
 
     fn reset_clicked(&mut self, vm: &mut MainViewModel, caps: &GpuCapabilities) {
-        self.editor.reset_to_stock();
-        if let Some(s) = self.editor.edit_status() {
-            self.say(s, false);
-        }
         let Some(tx) = self.tap.as_ref().map(Tap::sender) else { return };
         let intel = caps.can_edit_vf_curve;
         vm.queue_custom("Resetting the curve…", move |sh| {
             let result = sh.service.set_vf_curve_targets(&[]).map_err(|e| e.message);
             let reread = (result.is_ok() && intel).then(|| read_curve(&sh.service));
+            let readback =
+                (result.is_ok() && intel && sh.service.applied_profile().is_some()).then(|| Readback::gather(sh));
             Box::new(move |vm: &mut MainViewModel| {
                 let done = "Curve cleared on the GPU — back to stock.".to_owned();
                 match (result, reread) {
                     (Ok(()), Some(read)) => {
-                        vm.sync_from_card(Field::CoreOffset, 0);
+                        vm.sync_from_card_with_readback(Field::CoreOffset, 0, readback);
                         let _ = tx.send(CurveMsg::Loaded { read: Box::new(read), note: Some((done, false)) });
                     }
                     (Ok(()), None) => {
+                        let _ = tx.send(CurveMsg::ResetToStock);
                         let _ = tx.send(CurveMsg::Say(done, false));
                     }
                     (Err(e), _) => {
@@ -437,11 +443,13 @@ impl CurveWindow {
                 let after = svc.read_vf_curve().map_err(|e| e.message)?;
                 Ok((core, after))
             })();
+            let readback = (matches!(result, Ok((Some(_), _))) && svc.applied_profile().is_some())
+                .then(|| Readback::gather(sh));
             let sent = targets.len();
             Box::new(move |vm: &mut MainViewModel| match result {
                 Ok((core, after)) => {
                     if let Some(c) = core {
-                        vm.sync_from_card(Field::CoreOffset, c);
+                        vm.sync_from_card_with_readback(Field::CoreOffset, c, readback);
                     }
                     let applied = after.iter().filter(|p| p.live_mhz != p.stock_mhz).count();
                     let msg = if sent == 0 {
@@ -469,10 +477,11 @@ impl CurveWindow {
     // ------------------------------------------------------------------ the plot
 
     /// Pointer and keyboard handling, then painting. Returns true when the curve changed.
-    fn curve_editor(&mut self, ui: &mut Ui, size: egui::Vec2) -> bool {
+    fn curve_editor(&mut self, ui: &mut Ui, size: egui::Vec2, enabled: bool) -> bool {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let id = Id::unique("vf_curve_editor");
-        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+        let resp = ui.interact(rect, id, sense);
         let g = VfGeom { w: f64::from(rect.width()), h: f64::from(rect.height()) };
         let mut changed = false;
 
@@ -487,29 +496,31 @@ impl CurveWindow {
                 i.modifiers,
             )
         });
-        let inside = resp.hovered() && pos.is_some_and(|at| rect.contains(at));
-        if let Some(at) = pos {
+        let inside = enabled && resp.hovered() && pos.is_some_and(|at| rect.contains(at));
+        if enabled && let Some(at) = pos {
             let (x, y) = (f64::from(at.x - rect.left()), f64::from(at.y - rect.top()));
             if pressed && inside {
                 resp.request_focus();
                 let double =
                     self.last_press.is_some_and(|(t, p0)| now - t <= DOUBLE_CLICK_S && (at - p0).length() < 6.0);
                 self.last_press = if double { None } else { Some((now, at)) };
+                self.last_drag_mods = mods;
                 changed |= self.editor.press(&g, x, y, double);
-            } else if down && moving && self.editor.dragging().is_some() {
+            } else if down && (moving || mods != self.last_drag_mods) && self.editor.dragging().is_some() {
+                self.last_drag_mods = mods;
                 changed |= self.editor.drag_to(&g, y, mods.shift, mods.ctrl);
             }
             if secondary && inside {
                 changed |= self.editor.right_click();
             }
         }
-        // Button up, or the drag lost to Alt+Tab / a dialog: unfreeze the axes.
-        if !down && self.editor.dragging().is_some() {
+        // Button up, busy write started, or the drag lost to Alt+Tab / a dialog: unfreeze the axes.
+        if (!down || !enabled) && self.editor.dragging().is_some() {
             self.editor.end_drag();
         }
 
         // Arrow keys while the plot has focus (kept from egui's focus navigation).
-        if resp.has_focus() {
+        if enabled && resp.has_focus() {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     id,
@@ -536,7 +547,7 @@ impl CurveWindow {
                 changed |= self.editor.key(k, m.shift, m.ctrl).1;
             }
         }
-        if resp.hovered() {
+        if enabled && resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
         paint(ui, rect, &g, &self.editor);
@@ -546,8 +557,7 @@ impl CurveWindow {
 
 /// A toolbar button: WPF padding, all one height as the StackPanel stretches them.
 fn tool_button(ui: &mut Ui, text: &str, kind: ButtonKind, pad_x: f32, enabled: bool) -> egui::Response {
-    let w = ui.painter().layout_no_wrap(text.to_owned(), theme::regular(BODY), Color32::WHITE).size().x;
-    widgets::button(ui, text, kind, vec2((w + 2.0 * pad_x + 2.0).round(), 28.0), enabled, kind == ButtonKind::Primary)
+    widgets::text_button_sized(ui, text, kind, pad_x, 28.0, enabled, kind == ButtonKind::Primary)
 }
 
 /// The editor's own high-contrast colours (it drew into a DrawingContext, outside the brushes).

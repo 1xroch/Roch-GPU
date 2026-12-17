@@ -37,6 +37,52 @@ pub fn round_away(x: f64) -> f64 {
 /// exact binary value half to even ("45.2", "2422", "2.67", "0.1") — which is what .NET's
 /// *standard* `F<n>` format does, so `F<n>` sites keep using `{:.N}`. A negative value keeps its
 /// sign even when it rounds to zero ("-0", "-0.0"), as in .NET.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+fn format_dotnet_digits(v: f64, digits: &[u8], point: usize, min: usize, max: usize) -> String {
+    let int_raw = &digits[..point];
+    let first_nonzero = int_raw.iter().position(|&d| d != 0).unwrap_or(int_raw.len());
+    let int = &int_raw[first_nonzero..];
+    let mut frac_len = max;
+    while frac_len > min && digits[point + frac_len - 1] == 0 {
+        frac_len -= 1;
+    }
+    let cap = usize::from(v.is_sign_negative()) + int.len().max(1) + if frac_len > 0 { 1 + frac_len } else { 0 };
+    let mut s = String::with_capacity(cap);
+    if v.is_sign_negative() {
+        s.push('-');
+    }
+    if int.is_empty() {
+        s.push('0');
+    } else {
+        for &d in int {
+            s.push(char::from(b'0' + d));
+        }
+    }
+    if frac_len > 0 {
+        s.push('.');
+        for &d in &digits[point..point + frac_len] {
+            s.push(char::from(b'0' + d));
+        }
+    }
+    s
+}
+
 pub fn dotnet_custom(v: f64, min: usize, max: usize) -> String {
     if v.is_nan() {
         return "NaN".into();
@@ -45,21 +91,70 @@ pub fn dotnet_custom(v: f64, min: usize, max: usize) -> String {
         return if v > 0.0 { "∞".into() } else { "-∞".into() };
     }
     let max = max.max(min);
-    // 15 significant digits: "d.dddddddddddddd" and a decimal exponent.
-    let sci = format!("{:.14e}", v.abs());
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    // 15 significant digits: "d.dddddddddddddd" and a decimal exponent (at most 21 ASCII bytes).
+    let mut sci_buf = StackBuf::<32> { buf: [0; 32], len: 0 };
+    let _ = std::fmt::write(&mut sci_buf, format_args!("{:.14e}", v.abs()));
+    let sci = std::str::from_utf8(&sci_buf.buf[..sci_buf.len]).unwrap_or("0e0");
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((sci, "0"));
     let exp: i64 = exp.parse().unwrap_or(0);
-    let mut digits: Vec<u8> = mantissa.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
-    // `point` digits sit before the decimal point.
-    let mut point = exp + 1;
-    if point < 0 {
-        let mut padded = vec![0u8; (-point) as usize];
-        padded.extend(digits);
-        digits = padded;
-        point = 0;
+    let mut sig = [0u8; 16];
+    let mut sig_len = 0usize;
+    for b in mantissa.bytes() {
+        if b.is_ascii_digit() && sig_len < sig.len() {
+            sig[sig_len] = b - b'0';
+            sig_len += 1;
+        }
     }
-    let mut point = point as usize;
-    let keep = point + max;
+    // `point` digits sit before the decimal point.
+    let point = exp + 1;
+    let leading_zeros = if point < 0 { (-point) as usize } else { 0 };
+    let point_u = if point < 0 { 0 } else { point as usize };
+    // Stack fast path: avoids all intermediate heap allocations for every practical number.
+    let fits_stack = point >= -48 && point_u.checked_add(max).is_some_and(|n| n < 63) && leading_zeros + sig_len < 63;
+    if fits_stack {
+        // Reserve index 0 for a rounding carry out of the leading digit.
+        let mut buf = [0u8; 64];
+        let mut start = 1usize;
+        buf[start + leading_zeros..start + leading_zeros + sig_len].copy_from_slice(&sig[..sig_len]);
+        let mut len = leading_zeros + sig_len;
+        let mut pt = point_u;
+        let keep = pt + max;
+        if keep < len {
+            let up = buf[start + keep] >= 5;
+            len = keep;
+            if up {
+                let mut i = len;
+                loop {
+                    if i == 0 {
+                        start = 0;
+                        buf[0] = 1;
+                        len += 1;
+                        pt += 1;
+                        break;
+                    }
+                    i -= 1;
+                    if buf[start + i] == 9 {
+                        buf[start + i] = 0;
+                    } else {
+                        buf[start + i] += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if len < pt + max {
+            buf[start + len..start + pt + max].fill(0);
+            len = pt + max;
+        }
+        return format_dotnet_digits(v, &buf[start..start + len], pt, min, max);
+    }
+
+    // Heap fallback for extreme exponents (e.g. 1e300 / 1e-300).
+    let mut digits = Vec::with_capacity(leading_zeros + sig_len);
+    digits.resize(leading_zeros, 0);
+    digits.extend_from_slice(&sig[..sig_len]);
+    let mut pt = point_u;
+    let keep = pt + max;
     if keep < digits.len() {
         let up = digits[keep] >= 5;
         digits.truncate(keep);
@@ -68,7 +163,7 @@ pub fn dotnet_custom(v: f64, min: usize, max: usize) -> String {
             loop {
                 if i == 0 {
                     digits.insert(0, 1);
-                    point += 1;
+                    pt += 1;
                     break;
                 }
                 i -= 1;
@@ -81,23 +176,8 @@ pub fn dotnet_custom(v: f64, min: usize, max: usize) -> String {
             }
         }
     }
-    digits.resize(digits.len().max(point + max), 0);
-    let int: String = digits[..point].iter().map(|d| char::from(b'0' + d)).collect();
-    let int = int.trim_start_matches('0');
-    let mut frac: Vec<u8> = digits[point..point + max].to_vec();
-    while frac.len() > min && frac.last() == Some(&0) {
-        frac.pop();
-    }
-    let mut s = String::new();
-    if v.is_sign_negative() {
-        s.push('-');
-    }
-    s.push_str(if int.is_empty() { "0" } else { int });
-    if !frac.is_empty() {
-        s.push('.');
-        s.extend(frac.iter().map(|d| char::from(b'0' + d)));
-    }
-    s
+    digits.resize(digits.len().max(pt + max), 0);
+    format_dotnet_digits(v, &digits, pt, min, max)
 }
 
 /// `Math.Clamp` for integers that never panics: with inverted bounds the lower bound wins, which

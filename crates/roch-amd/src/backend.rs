@@ -64,6 +64,8 @@ pub struct AmdBackend {
     adapter_index: Vec<i32>,
     /// Same index -> PCI identity.
     pnp_ids: Vec<String>,
+    /// Cached PCI device id per GPU, parsed from `pnp_ids` once during enumeration.
+    device_ids: Vec<i32>,
     adapter_failures: Vec<String>,
     // Per adapter: a second AMD card has its own limits, and clamping one card's writes to the
     // other's ranges would silently truncate them.
@@ -212,9 +214,21 @@ fn pm_value(buf: &[i32], id: i32) -> f64 {
     }
 }
 
-/// The string at `offset` in a zeroed driver buffer, up to its NUL; "" when blank.
-fn ansi_at(buf: &[u8], offset: usize) -> String {
-    c_str(buf.get(offset..).unwrap_or(&[]))
+/// Resolve an OD8 write value: in RDNA 3 absolute mode (`range.min > 0`), `0` (or negative) is
+/// the "stock" sentinel and must write `range.default` rather than clamping to `range.min`
+/// (which would drop an RX 7900 XT to 700 mV or 500 MHz).
+fn resolve_od8_target(value: i32, range: Od8Range) -> i32 {
+    if range.min > 0 && value <= 0 {
+        clamp_i32(range.default, range.min, range.max)
+    } else {
+        clamp_i32(value, range.min, range.max)
+    }
+}
+
+/// The string at `offset` in a zeroed driver buffer, bounded to `max_len` bytes, up to its NUL.
+fn ansi_at(buf: &[u8], offset: usize, max_len: usize) -> String {
+    let end = offset.saturating_add(max_len).min(buf.len());
+    c_str(buf.get(offset..end).unwrap_or(&[]))
 }
 
 /// .NET `{x:0}`.
@@ -234,6 +248,7 @@ impl AmdBackend {
             devices: Vec::new(),
             adapter_index: Vec::new(),
             pnp_ids: Vec::new(),
+            device_ids: Vec::new(),
             adapter_failures: Vec::new(),
             caps: HashMap::new(),
             ranges_by_gpu: HashMap::new(),
@@ -335,6 +350,7 @@ impl AmdBackend {
         self.devices.clear();
         self.adapter_index.clear();
         self.pnp_ids.clear();
+        self.device_ids.clear();
         self.caps.clear();
         self.ranges_by_gpu.clear();
         self.streams.clear();
@@ -376,11 +392,15 @@ impl AmdBackend {
             // device seen only after success: another display entry may work.
             let gpu = self.devices.len();
             let name = c_str(&ai.str_adapter_name);
+            let pnp = c_str(&ai.str_pnp_string);
+            let identity = parse_pnp_identity(&pnp);
             self.adapter_index.push(ai.i_adapter_index);
-            self.pnp_ids.push(c_str(&ai.str_pnp_string));
+            self.pnp_ids.push(pnp);
+            self.device_ids.push(identity.map_or(0, |i| i.0));
             if let Err(e) = self.load_ranges(gpu) {
                 self.adapter_index.truncate(gpu);
                 self.pnp_ids.truncate(gpu);
+                self.device_ids.truncate(gpu);
                 self.caps.remove(&gpu);
                 self.ranges_by_gpu.remove(&gpu);
                 self.adapter_failures.push(format!("{name} (ADL {}): {}", ai.i_adapter_index, e.message));
@@ -399,9 +419,10 @@ impl AmdBackend {
             let driver_version = self.read_driver_version(&c_str(&ai.str_driver_path));
             let vram_megabytes = self.read_vram_megabytes(ai.i_adapter_index);
             let bios_version = self.read_bios_version(ai.i_adapter_index);
+            let board_vendor = identity.map(|(_, v, _)| GpuIdentity::board_vendor(v)).unwrap_or_default();
             self.devices.push(GpuDevice {
-                pci_bus: None,
-                board_vendor: String::new(),
+                pci_bus: u32::try_from(ai.i_bus_number).ok(),
+                board_vendor,
                 index: self.devices.len(),
                 // A blank ADL name stays blank (the original's "AMD GPU" fallback only caught null).
                 name,
@@ -434,8 +455,8 @@ impl AmdBackend {
             if unsafe { f(self.context, buf.as_mut_ptr().cast()) } != ADL_OK {
                 return None;
             }
-            let driver = ansi_at(&buf, 0);
-            let catalyst = ansi_at(&buf, 256);
+            let driver = ansi_at(&buf, 0, 256);
+            let catalyst = ansi_at(&buf, 256, 256);
             Some(if !catalyst.is_empty() { catalyst } else { driver })
         })()
         .unwrap_or_default();
@@ -451,7 +472,7 @@ impl AmdBackend {
         let mut buf = vec![0u8; 1024];
         // SAFETY: ADLBiosInfo is {partNumber[256], version[256], date[256]} — 768 of our 1024 bytes.
         if unsafe { f(self.context, adapter, buf.as_mut_ptr().cast()) } == ADL_OK {
-            ansi_at(&buf, 256)
+            ansi_at(&buf, 256, 256)
         } else {
             String::new()
         }
@@ -462,13 +483,13 @@ impl AmdBackend {
         let Some(f) = self.api.as_ref().and_then(|a| a.adapter_memory_info2_get.or(a.adapter_memory_info_get)) else {
             return 0;
         };
-        let mut buf = vec![0u8; 2048];
-        // SAFETY: 2048 zeroed bytes is larger than ADLMemoryInfo2 / ADLMemoryInfo.
+        let mut buf = [0u64; 256];
+        // SAFETY: 2048 zeroed, 8-byte-aligned bytes is larger than ADLMemoryInfo2 / ADLMemoryInfo.
         if unsafe { f(self.context, adapter, buf.as_mut_ptr().cast()) } != ADL_OK {
             return 0;
         }
         // Both structs open with long long iMemorySize.
-        let bytes = buf.first_chunk::<8>().map(|b| i64::from_le_bytes(*b)).unwrap_or(0);
+        let bytes = buf[0] as i64;
         let mb = bytes / (1024 * 1024);
         // Sanity-check rather than trust it: a wrong struct shape shows up as a nonsense number,
         // and "unknown" is a better answer than "1048576 GB".
@@ -479,13 +500,13 @@ impl AmdBackend {
         let Some(f) = self.api.as_ref().and_then(|a| a.adapter_memory_info_x4_get) else {
             return (String::new(), String::new());
         };
-        let mut buf = vec![0u8; size_of::<MemoryInfoX4>()];
-        // SAFETY: the buffer is exactly one zeroed ADLMemoryInfoX4.
-        if unsafe { f(self.context, adapter, buf.as_mut_ptr().cast()) } != ADL_OK {
+        let mut info = std::mem::MaybeUninit::<MemoryInfoX4>::zeroed();
+        // SAFETY: properly aligned, zeroed ADLMemoryInfoX4 buffer; every bit pattern is valid.
+        if unsafe { f(self.context, adapter, info.as_mut_ptr().cast()) } != ADL_OK {
             return (String::new(), String::new());
         }
-        // SAFETY: the buffer is size_of::<MemoryInfoX4>() bytes and the struct is plain data.
-        let info: MemoryInfoX4 = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+        // SAFETY: initialized to zero and populated by ADL with plain integer/byte fields.
+        let info = unsafe { info.assume_init() };
         let vendor = match info.i_vram_vendor_rev_id {
             1 => "Samsung".to_string(),
             v if v > 0 => format!("Vendor {v}"),
@@ -554,7 +575,7 @@ impl AmdBackend {
         Ok(self.caps.get(&gpu).is_some_and(|&c| c & feature == feature))
     }
 
-    /// Current values for every OD8 feature, indexed by [`Od8Id`]. Zeros when the read fails.
+    /// Current values for every OD8 feature, indexed by [`Od8Id`].
     fn read_current(&self, gpu: usize) -> Result<[i32; OD8_COUNT]> {
         let adapter = self.adapter(gpu)?;
         let f = need(self.api()?.od8_current_setting_x2_get, "ADL2_Overdrive8_Current_SettingX2_Get")?;
@@ -562,18 +583,20 @@ impl AmdBackend {
         let mut list: *mut c_void = null_mut();
         // SAFETY: out-pointers to locals; `count` pre-set to the table size we expect.
         let rc = unsafe { f(self.context, adapter, &mut count, &mut list) };
-        let mut values = [0i32; OD8_COUNT];
-        if rc != ADL_OK || list.is_null() {
-            return Ok(values);
-        }
-        let n = count.clamp(0, OD8_COUNT as i32) as usize;
-        for (i, v) in values.iter_mut().enumerate().take(n) {
-            // SAFETY: the driver allocated `count` ints.
-            *v = unsafe { std::ptr::read_unaligned((list as *const i32).add(i)) };
-        }
-        // SAFETY: as above.
+        let result = if rc != ADL_OK || list.is_null() {
+            Err(GpuError::new(format!("Could not read current Overdrive 8 settings: {}.", describe(rc))))
+        } else {
+            let mut values = [0i32; OD8_COUNT];
+            let n = count.clamp(0, OD8_COUNT as i32) as usize;
+            for (i, v) in values.iter_mut().enumerate().take(n) {
+                // SAFETY: the driver allocated `count` ints.
+                *v = unsafe { std::ptr::read_unaligned((list as *const i32).add(i)) };
+            }
+            Ok(values)
+        };
+        // SAFETY: freed unconditionally even on error in case ADL allocated through our callback.
         unsafe { adl::co_free(list) };
-        Ok(values)
+        result
     }
 
     /// Write one or more OD8 settings. Every slot is sent every time — the driver takes the whole
@@ -968,30 +991,38 @@ impl GpuBackend for AmdBackend {
         // The caller-owned ADL context stays alive until ADLX has finished using it (&mut self).
         let context = self.live()?;
         let adapter = self.adapter(gpu)?;
-        let query = need(self.api()?.new_query_pm_log_data_get, "ADL2_New_QueryPMLogData_Get")?;
-        let mut buf = vec![0i32; PM_LOG_BYTES / 4];
         let mut pm = HashMap::new();
-        // SAFETY: `buf` is the full zeroed ADLPMLogDataOutput.
-        if unsafe { query(context, adapter, buf.as_mut_ptr().cast()) } == ADL_OK {
-            for id in 1..256 {
-                let value = pm_value(&buf, id);
-                if value.is_finite() {
-                    pm.insert(id, value);
+        // If a streaming PMLog session is already active (headless adapter where the one-shot query
+        // answered empty), read directly from its volatile block instead of repeating the empty call.
+        if let Some(stream) = self.stream(gpu) {
+            pm = stream.sample();
+        }
+        if !pm.contains_key(&pm_log::CORE_CLOCK_MHZ) && !pm.contains_key(&pm_log::TEMPERATURE_EDGE) {
+            let query = need(self.api()?.new_query_pm_log_data_get, "ADL2_New_QueryPMLogData_Get")?;
+            let mut buf = [0i32; PM_LOG_BYTES / 4];
+            // SAFETY: `buf` is the full zeroed ADLPMLogDataOutput.
+            if unsafe { query(context, adapter, buf.as_mut_ptr().cast()) } == ADL_OK {
+                for id in 1..256 {
+                    let value = pm_value(&buf, id);
+                    if value.is_finite() {
+                        pm.insert(id, value);
+                    }
+                }
+            }
+            // An adapter with no display attached answers the one-shot query with nothing at all:
+            // rc can even be OK with every sensor marked unsupported. The driver still streams that
+            // card, so fall back to a streaming session rather than reporting a column of NaN.
+            if !pm.contains_key(&pm_log::CORE_CLOCK_MHZ) && !pm.contains_key(&pm_log::TEMPERATURE_EDGE) {
+                for (id, value) in self.stream_sample(gpu) {
+                    pm.entry(id).or_insert(value);
                 }
             }
         }
-        // An adapter with no display attached answers the one-shot query with nothing at all:
-        // rc can even be OK with every sensor marked unsupported. The driver still streams that
-        // card, so fall back to a streaming session rather than reporting a column of NaN.
-        if !pm.contains_key(&pm_log::CORE_CLOCK_MHZ) && !pm.contains_key(&pm_log::TEMPERATURE_EDGE) {
-            for (id, value) in self.stream_sample(gpu) {
-                pm.entry(id).or_insert(value);
-            }
-        }
-        let device_id = self.pnp_ids.get(gpu).and_then(|p| parse_pnp_identity(p)).map_or(0, |i| i.0);
+        let device_id = self.device_ids.get(gpu).copied().unwrap_or(0);
         AmdTelemetryMapper::normalize_bus_speed(&mut pm, device_id);
-        // A failed PMLog query must not prevent the independent ADLX fallback.
-        let adlx = self.adlx.read(context, adapter);
+        // Only ask ADLX for metrics that PMLog did not already provide (plus VRAM/shared memory).
+        let needed = AmdTelemetryMapper::adlx_needed_mask(&pm);
+        let adlx = self.adlx.read_needed(context, adapter, needed);
         let mut t = AmdTelemetryMapper::map(&pm, &adlx);
         t.limit_reason = match pm.get(&pm_log::THROTTLER_STATUS) {
             Some(&flags) => throttle_text(flags),
@@ -1005,28 +1036,25 @@ impl GpuBackend for AmdBackend {
     /// Worth being straight about what this saves on AMD: the driver returns every sensor from a
     /// single QueryPMLogData call, so unlike NVIDIA the call itself is the cost here and a running
     /// curve still needs it. What it does avoid is building a whole sample for one number. Never
-    /// fails: any problem yields an empty sample, as in the original.
+    /// fails: any problem yields an empty sample with NaN temperature.
     fn read_temperature_only(&mut self, gpu: usize) -> Result<GpuTelemetry> {
-        let edge = (|| {
-            let context = self.live().ok()?;
-            let adapter = self.adapter(gpu).ok()?;
-            let query = self.api.as_ref()?.new_query_pm_log_data_get?;
-            let mut buf = vec![0i32; PM_LOG_BYTES / 4];
-            // SAFETY: `buf` is the full zeroed ADLPMLogDataOutput.
-            if unsafe { query(context, adapter, buf.as_mut_ptr().cast()) } != ADL_OK {
-                return None;
-            }
-            let edge = pm_value(&buf, pm_log::TEMPERATURE_EDGE);
-            edge.is_finite().then_some(edge)
-        })();
-        // A card the one-shot query will not answer has its temperature in the streaming session
-        // instead. Only one already running is read: a tick that exists to step a fan curve must
-        // not block on starting a stream, and `read_telemetry` has already started it if it can.
-        let edge = edge.or_else(|| {
-            let sample = self.stream(gpu)?.sample();
-            sample.get(&pm_log::TEMPERATURE_EDGE).copied().filter(|edge| edge.is_finite())
-        });
-        Ok(GpuTelemetry { temperature_c: edge.unwrap_or(0.0), ..GpuTelemetry::default() })
+        let edge = self
+            .stream(gpu)
+            .and_then(|s| s.sample().get(&pm_log::TEMPERATURE_EDGE).copied())
+            .filter(|edge| edge.is_finite())
+            .or_else(|| {
+                let context = self.live().ok()?;
+                let adapter = self.adapter(gpu).ok()?;
+                let query = self.api.as_ref()?.new_query_pm_log_data_get?;
+                let mut buf = [0i32; PM_LOG_BYTES / 4];
+                // SAFETY: `buf` is the full zeroed ADLPMLogDataOutput.
+                if unsafe { query(context, adapter, buf.as_mut_ptr().cast()) } != ADL_OK {
+                    return None;
+                }
+                let edge = pm_value(&buf, pm_log::TEMPERATURE_EDGE);
+                edge.is_finite().then_some(edge)
+            });
+        Ok(GpuTelemetry { temperature_c: edge.unwrap_or(f64::NAN), ..GpuTelemetry::default() })
     }
 
     fn read_tuning_state(&mut self, gpu: usize) -> Result<GpuTuningState> {
@@ -1056,7 +1084,7 @@ impl GpuBackend for AmdBackend {
         if !r.supported() {
             bail!("This card does not expose a core clock offset.");
         }
-        self.write(gpu, &[(Od8Id::GfxClkFMax, clamp_i32(offset_mhz, r.min, r.max))])
+        self.write(gpu, &[(Od8Id::GfxClkFMax, resolve_od8_target(offset_mhz, r))])
     }
 
     fn set_core_min_clock(&mut self, gpu: usize, mhz: i32) -> Result<()> {
@@ -1098,7 +1126,7 @@ impl GpuBackend for AmdBackend {
         Ok(())
     }
 
-    /// Negative mV offset applied to the whole curve. 0 restores stock.
+    /// Negative mV offset applied to the whole curve, or absolute max mV on RDNA 3. 0 restores stock.
     fn set_voltage_curve_offset(&mut self, gpu: usize, offset_mv: i32, _extra_clock_mhz: i32) -> Result<()> {
         let r = self.range(gpu, Od8Id::OdVoltage)?;
         if !r.supported() {
@@ -1107,7 +1135,7 @@ impl GpuBackend for AmdBackend {
             }
             bail!("This card does not expose a voltage offset.");
         }
-        self.write(gpu, &[(Od8Id::OdVoltage, clamp_i32(offset_mv, r.min, r.max))])
+        self.write(gpu, &[(Od8Id::OdVoltage, resolve_od8_target(offset_mv, r))])
     }
 
     fn set_zero_rpm(&mut self, gpu: usize, enabled: bool) -> Result<()> {
@@ -1180,17 +1208,33 @@ impl GpuBackend for AmdBackend {
 
     fn reset_to_defaults(&mut self, gpu: usize) -> Result<()> {
         let mut errors = Vec::new();
+        // Reset only the controls this backend manages and that the adapter's capability mask
+        // enables, avoiding Auto-OC/Auto-UV/OptimizedPowerMode toggles or duplicate fan-curve IDs
+        // (which `set_fan_auto` resets right after).
+        let managed: [(Od8Id, i32); 8] = [
+            (Od8Id::GfxClkFMax, od8_feature::GFX_CLK_LIMITS),
+            (Od8Id::GfxClkFMin, od8_feature::GFX_CLK_LIMITS),
+            (Od8Id::UClkFMax, od8_feature::UCLK_MAX),
+            (Od8Id::PowerPercentage, od8_feature::POWER_LIMIT),
+            (Od8Id::OperatingTempMax, od8_feature::TEMPERATURE_SYSTEM),
+            (Od8Id::AcTiming, od8_feature::MEMORY_TIMING_TUNE),
+            (Od8Id::FanZeroRpmControl, od8_feature::FAN_ZERO_RPM_CONTROL),
+            (Od8Id::OdVoltage, od8_feature::OD_VOLTAGE_LIMIT),
+        ];
         let mut writes = Vec::new();
-        for id in Od8Id::ALL {
+        for (id, feature) in managed {
             let r = self.range(gpu, id)?;
-            if r.supported() {
+            if r.supported() && self.has(gpu, feature)? {
                 writes.push((id, r.default));
             }
         }
-        if !writes.is_empty()
-            && let Err(e) = self.write(gpu, &writes)
-        {
-            errors.push(e.message);
+        if !writes.is_empty() && self.write(gpu, &writes).is_err() {
+            // If a batched write is rejected due to one cranky control, reset each individually.
+            for (id, default) in writes {
+                if let Err(e) = self.write(gpu, &[(id, default)]) {
+                    errors.push(format!("{}: {}", id.name(), e.message));
+                }
+            }
         }
         if let Err(e) = self.set_fan_auto(gpu) {
             errors.push(e.message);
@@ -1392,7 +1436,19 @@ mod tests {
     fn declares_its_own_temperature_only_read() {
         let mut b = AmdBackend::new();
         let t = b.read_temperature_only(0).expect("temperature-only never fails");
-        assert_eq!(t.temperature_c, 0.0);
+        assert!(t.temperature_c.is_nan());
         assert!(b.read_telemetry(0).is_err());
+    }
+
+    #[test]
+    fn rdna3_absolute_zero_sentinel_restores_default_instead_of_clamping_to_floor() {
+        let rdna3_volt = Od8Range { min: 700, max: 1100, default: 1100 };
+        assert_eq!(resolve_od8_target(0, rdna3_volt), 1100);
+        assert_eq!(resolve_od8_target(-50, rdna3_volt), 1100);
+        assert_eq!(resolve_od8_target(1025, rdna3_volt), 1025);
+        assert_eq!(resolve_od8_target(500, rdna3_volt), 700);
+        let rdna4_volt = Od8Range { min: -200, max: 0, default: 0 };
+        assert_eq!(resolve_od8_target(0, rdna4_volt), 0);
+        assert_eq!(resolve_od8_target(-75, rdna4_volt), -75);
     }
 }

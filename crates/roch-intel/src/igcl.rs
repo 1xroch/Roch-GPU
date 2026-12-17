@@ -336,10 +336,53 @@ pub(crate) fn check(result: u32, operation: &str) -> R<()> {
 // ---------------------------------------------------------------------------------------------
 // The loaded library.
 
-/// The installed `ControlLib.dll`. Every function pointer resolved from it is used only while
-/// this value is alive.
+/// The installed `ControlLib.dll` with every export resolved once at load time (so hot telemetry
+/// polls and control reads never allocate or call `GetProcAddress`).
 pub(crate) struct Igcl {
     lib: Library,
+    init: Option<InitFn>,
+    close: Option<HandleFn>,
+    oc_waiver_set: Option<HandleFn>,
+    oc_reset_to_default: Option<HandleFn>,
+    fan_set_default_mode: Option<HandleFn>,
+    enum_devices: Option<EnumerateFn>,
+    enum_fans: Option<EnumerateFn>,
+    enum_memory_modules: Option<EnumerateFn>,
+    enum_temperature_sensors: Option<EnumerateFn>,
+    enum_frequency_domains: Option<EnumerateFn>,
+    enum_firmware_components: Option<EnumerateFn>,
+    get_device_properties: Option<BufferFn>,
+    oc_get_properties: Option<BufferFn>,
+    temp_get_properties: Option<BufferFn>,
+    mem_get_properties: Option<BufferFn>,
+    mem_get_state: Option<BufferFn>,
+    fan_get_properties: Option<BufferFn>,
+    fan_get_config: Option<BufferFn>,
+    fan_set_speed_table_mode: Option<BufferFn>,
+    freq_get_properties: Option<BufferFn>,
+    freq_get_range: Option<BufferFn>,
+    freq_set_range: Option<BufferFn>,
+    get_firmware_properties: Option<BufferFn>,
+    pci_get_properties: Option<BufferFn>,
+    pci_get_state: Option<BufferFn>,
+    power_telemetry_get_v2: Option<BufferFn>,
+    temp_get_state: Option<GetDoubleFn>,
+    oc_gpu_freq_get: Option<GetDoubleFn>,
+    oc_vram_speed_get: Option<GetDoubleFn>,
+    oc_gpu_volt_get: Option<GetDoubleFn>,
+    oc_power_limit_get: Option<GetDoubleFn>,
+    oc_temp_limit_get: Option<GetDoubleFn>,
+    oc_gpu_freq_set: Option<SetDoubleFn>,
+    oc_vram_speed_set: Option<SetDoubleFn>,
+    oc_gpu_volt_set: Option<SetDoubleFn>,
+    oc_power_limit_set: Option<SetDoubleFn>,
+    oc_temp_limit_set: Option<SetDoubleFn>,
+    read_vf_curve: Option<ReadCurveFn>,
+    write_vf_curve: Option<WriteCurveFn>,
+}
+
+fn missing_export(name: &str) -> Fault {
+    Fault::MissingExport(format!("Symbol '{name}' not found in ControlLib.dll."))
 }
 
 impl Igcl {
@@ -349,10 +392,56 @@ impl Igcl {
         if !cfg!(windows) || !cfg!(target_pointer_width = "64") {
             return Err(GpuError::new("Intel IGCL requires 64-bit Windows."));
         }
-        Ok(Igcl { lib: native::load_system32("ControlLib.dll")? })
+        let lib = native::load_system32("ControlLib.dll")?;
+        // SAFETY: each signature matches the public `igcl_api.h` prototype for that export.
+        unsafe {
+            use native::optional_symbol as sym;
+            Ok(Igcl {
+                init: sym(&lib, "ctlInit"),
+                close: sym(&lib, "ctlClose"),
+                oc_waiver_set: sym(&lib, "ctlOverclockWaiverSet"),
+                oc_reset_to_default: sym(&lib, "ctlOverclockResetToDefault"),
+                fan_set_default_mode: sym(&lib, "ctlFanSetDefaultMode"),
+                enum_devices: sym(&lib, "ctlEnumerateDevices"),
+                enum_fans: sym(&lib, "ctlEnumFans"),
+                enum_memory_modules: sym(&lib, "ctlEnumMemoryModules"),
+                enum_temperature_sensors: sym(&lib, "ctlEnumTemperatureSensors"),
+                enum_frequency_domains: sym(&lib, "ctlEnumFrequencyDomains"),
+                enum_firmware_components: sym(&lib, "ctlEnumerateFirmwareComponents"),
+                get_device_properties: sym(&lib, "ctlGetDeviceProperties"),
+                oc_get_properties: sym(&lib, "ctlOverclockGetProperties"),
+                temp_get_properties: sym(&lib, "ctlTemperatureGetProperties"),
+                mem_get_properties: sym(&lib, "ctlMemoryGetProperties"),
+                mem_get_state: sym(&lib, "ctlMemoryGetState"),
+                fan_get_properties: sym(&lib, "ctlFanGetProperties"),
+                fan_get_config: sym(&lib, "ctlFanGetConfig"),
+                fan_set_speed_table_mode: sym(&lib, "ctlFanSetSpeedTableMode"),
+                freq_get_properties: sym(&lib, "ctlFrequencyGetProperties"),
+                freq_get_range: sym(&lib, "ctlFrequencyGetRange"),
+                freq_set_range: sym(&lib, "ctlFrequencySetRange"),
+                get_firmware_properties: sym(&lib, "ctlGetFirmwareComponentProperties"),
+                pci_get_properties: sym(&lib, "ctlPciGetProperties"),
+                pci_get_state: sym(&lib, "ctlPciGetState"),
+                power_telemetry_get_v2: sym(&lib, "ctlPowerTelemetryGetV2"),
+                temp_get_state: sym(&lib, "ctlTemperatureGetState"),
+                oc_gpu_freq_get: sym(&lib, "ctlOverclockGpuFrequencyOffsetGetV2"),
+                oc_vram_speed_get: sym(&lib, "ctlOverclockVramMemSpeedLimitGetV2"),
+                oc_gpu_volt_get: sym(&lib, "ctlOverclockGpuMaxVoltageOffsetGetV2"),
+                oc_power_limit_get: sym(&lib, "ctlOverclockPowerLimitGetV2"),
+                oc_temp_limit_get: sym(&lib, "ctlOverclockTemperatureLimitGetV2"),
+                oc_gpu_freq_set: sym(&lib, "ctlOverclockGpuFrequencyOffsetSetV2"),
+                oc_vram_speed_set: sym(&lib, "ctlOverclockVramMemSpeedLimitSetV2"),
+                oc_gpu_volt_set: sym(&lib, "ctlOverclockGpuMaxVoltageOffsetSetV2"),
+                oc_power_limit_set: sym(&lib, "ctlOverclockPowerLimitSetV2"),
+                oc_temp_limit_set: sym(&lib, "ctlOverclockTemperatureLimitSetV2"),
+                read_vf_curve: sym(&lib, "ctlOverclockReadVFCurve"),
+                write_vf_curve: sym(&lib, "ctlOverclockWriteCustomVFCurve"),
+                lib,
+            })
+        }
     }
 
-    /// Resolve an export; absence is [`Fault::MissingExport`].
+    /// Resolve an export dynamically when not in the pre-resolved table; absence is [`Fault::MissingExport`].
     ///
     /// # Safety
     /// `F` must match the export's real signature.
@@ -360,11 +449,102 @@ impl Igcl {
         unsafe { native::symbol::<F>(&self.lib, name) }.map_err(|e| Fault::MissingExport(e.message))
     }
 
+    fn buffer_fn(&self, name: &str) -> R<BufferFn> {
+        let cached = match name {
+            "ctlGetDeviceProperties" => Some(self.get_device_properties),
+            "ctlOverclockGetProperties" => Some(self.oc_get_properties),
+            "ctlTemperatureGetProperties" => Some(self.temp_get_properties),
+            "ctlMemoryGetProperties" => Some(self.mem_get_properties),
+            "ctlMemoryGetState" => Some(self.mem_get_state),
+            "ctlFanGetProperties" => Some(self.fan_get_properties),
+            "ctlFanGetConfig" => Some(self.fan_get_config),
+            "ctlFanSetSpeedTableMode" => Some(self.fan_set_speed_table_mode),
+            "ctlFrequencyGetProperties" => Some(self.freq_get_properties),
+            "ctlFrequencyGetRange" => Some(self.freq_get_range),
+            "ctlFrequencySetRange" => Some(self.freq_set_range),
+            "ctlGetFirmwareComponentProperties" => Some(self.get_firmware_properties),
+            "ctlPciGetProperties" => Some(self.pci_get_properties),
+            "ctlPciGetState" => Some(self.pci_get_state),
+            "ctlPowerTelemetryGetV2" => Some(self.power_telemetry_get_v2),
+            _ => None,
+        };
+        match cached {
+            Some(opt) => opt.ok_or_else(|| missing_export(name)),
+            // SAFETY: caller guarantees BufferFn signature.
+            None => unsafe { self.function::<BufferFn>(name) },
+        }
+    }
+
+    fn handle_fn(&self, name: &str) -> R<HandleFn> {
+        let cached = match name {
+            "ctlClose" => Some(self.close),
+            "ctlOverclockWaiverSet" => Some(self.oc_waiver_set),
+            "ctlOverclockResetToDefault" => Some(self.oc_reset_to_default),
+            "ctlFanSetDefaultMode" => Some(self.fan_set_default_mode),
+            _ => None,
+        };
+        match cached {
+            Some(opt) => opt.ok_or_else(|| missing_export(name)),
+            // SAFETY: caller guarantees HandleFn signature.
+            None => unsafe { self.function::<HandleFn>(name) },
+        }
+    }
+
+    fn get_double_fn(&self, name: &str) -> R<GetDoubleFn> {
+        let cached = match name {
+            "ctlTemperatureGetState" => Some(self.temp_get_state),
+            "ctlOverclockGpuFrequencyOffsetGetV2" => Some(self.oc_gpu_freq_get),
+            "ctlOverclockVramMemSpeedLimitGetV2" => Some(self.oc_vram_speed_get),
+            "ctlOverclockGpuMaxVoltageOffsetGetV2" => Some(self.oc_gpu_volt_get),
+            "ctlOverclockPowerLimitGetV2" => Some(self.oc_power_limit_get),
+            "ctlOverclockTemperatureLimitGetV2" => Some(self.oc_temp_limit_get),
+            _ => None,
+        };
+        match cached {
+            Some(opt) => opt.ok_or_else(|| missing_export(name)),
+            // SAFETY: caller guarantees GetDoubleFn signature.
+            None => unsafe { self.function::<GetDoubleFn>(name) },
+        }
+    }
+
+    fn set_double_fn(&self, name: &str) -> R<SetDoubleFn> {
+        let cached = match name {
+            "ctlOverclockGpuFrequencyOffsetSetV2" => Some(self.oc_gpu_freq_set),
+            "ctlOverclockVramMemSpeedLimitSetV2" => Some(self.oc_vram_speed_set),
+            "ctlOverclockGpuMaxVoltageOffsetSetV2" => Some(self.oc_gpu_volt_set),
+            "ctlOverclockPowerLimitSetV2" => Some(self.oc_power_limit_set),
+            "ctlOverclockTemperatureLimitSetV2" => Some(self.oc_temp_limit_set),
+            _ => None,
+        };
+        match cached {
+            Some(opt) => opt.ok_or_else(|| missing_export(name)),
+            // SAFETY: caller guarantees SetDoubleFn signature.
+            None => unsafe { self.function::<SetDoubleFn>(name) },
+        }
+    }
+
+    fn enumerate_fn(&self, name: &str) -> R<EnumerateFn> {
+        let cached = match name {
+            "ctlEnumerateDevices" => Some(self.enum_devices),
+            "ctlEnumFans" => Some(self.enum_fans),
+            "ctlEnumMemoryModules" => Some(self.enum_memory_modules),
+            "ctlEnumTemperatureSensors" => Some(self.enum_temperature_sensors),
+            "ctlEnumFrequencyDomains" => Some(self.enum_frequency_domains),
+            "ctlEnumerateFirmwareComponents" => Some(self.enum_firmware_components),
+            _ => None,
+        };
+        match cached {
+            Some(opt) => opt.ok_or_else(|| missing_export(name)),
+            // SAFETY: caller guarantees EnumerateFn signature.
+            None => unsafe { self.function::<EnumerateFn>(name) },
+        }
+    }
+
     /// Call a `ctlX(handle, struct*)` export on `buf` and return its raw status.
     pub(crate) fn call_buffer(&self, name: &str, handle: CtlHandle, buf: &mut Buf) -> R<u32> {
+        let f = self.buffer_fn(name)?;
         // SAFETY: BufferFn is the signature of every sized-structure IGCL call; `buf` is a live,
         // writable allocation whose `Size` header bounds what the driver touches.
-        let f = unsafe { self.function::<BufferFn>(name)? };
         Ok(unsafe { f(handle.0, buf.as_mut_ptr()) })
     }
 
@@ -377,32 +557,32 @@ impl Igcl {
 
     /// Call a `ctlX(handle)` export and return its raw status.
     pub(crate) fn call_handle(&self, name: &str, handle: CtlHandle) -> R<u32> {
+        let f = self.handle_fn(name)?;
         // SAFETY: HandleFn matches every single-handle IGCL call used here.
-        let f = unsafe { self.function::<HandleFn>(name)? };
         Ok(unsafe { f(handle.0) })
     }
 
     /// `ctlX(handle, double*)`, status-checked with `operation` in the message.
     pub(crate) fn get_double(&self, name: &str, handle: CtlHandle, operation: &str) -> R<f64> {
-        // SAFETY: GetDoubleFn matches the V2 overclock getters and ctlTemperatureGetState.
-        let f = unsafe { self.function::<GetDoubleFn>(name)? };
+        let f = self.get_double_fn(name)?;
         let mut value = 0.0f64;
+        // SAFETY: GetDoubleFn matches the V2 overclock getters and ctlTemperatureGetState.
         check(unsafe { f(handle.0, &mut value) }, operation)?;
         Ok(value)
     }
 
     /// `ctlX(handle, double)`, status-checked.
     pub(crate) fn set_double(&self, name: &str, handle: CtlHandle, value: f64, operation: &str) -> R<()> {
+        let f = self.set_double_fn(name)?;
         // SAFETY: SetDoubleFn matches the V2 overclock setters.
-        let f = unsafe { self.function::<SetDoubleFn>(name)? };
         check(unsafe { f(handle.0, value) }, operation)
     }
 
     /// `Igcl.Handles`: the two-call enumeration pattern, bounded at 128 handles.
     pub(crate) fn handles(&self, name: &str, parent: CtlHandle) -> R<Vec<CtlHandle>> {
-        // SAFETY: EnumerateFn matches every ctlEnum* export.
-        let f = unsafe { self.function::<EnumerateFn>(name)? };
+        let f = self.enumerate_fn(name)?;
         let mut count = 0u32;
+        // SAFETY: EnumerateFn matches every ctlEnum* export.
         check(unsafe { f(parent.0, &mut count, ptr::null_mut()) }, name)?;
         if count > 128 {
             fail!("Intel returned an invalid handle count.");
@@ -422,17 +602,14 @@ impl Igcl {
 
     /// `ctlOverclockReadVFCurve` → (status of first call, points). See `IntelBackend::curve`.
     pub(crate) fn read_curve_fn(&self) -> R<ReadCurveFn> {
-        // SAFETY: signature from igcl_api.h.
-        unsafe { self.function::<ReadCurveFn>("ctlOverclockReadVFCurve") }
+        self.read_vf_curve.ok_or_else(|| missing_export("ctlOverclockReadVFCurve"))
     }
 
     pub(crate) fn write_curve_fn(&self) -> R<WriteCurveFn> {
-        // SAFETY: signature from igcl_api.h.
-        unsafe { self.function::<WriteCurveFn>("ctlOverclockWriteCustomVFCurve") }
+        self.write_vf_curve.ok_or_else(|| missing_export("ctlOverclockWriteCustomVFCurve"))
     }
 
     pub(crate) fn init_fn(&self) -> R<InitFn> {
-        // SAFETY: signature from igcl_api.h.
-        unsafe { self.function::<InitFn>("ctlInit") }
+        self.init.ok_or_else(|| missing_export("ctlInit"))
     }
 }

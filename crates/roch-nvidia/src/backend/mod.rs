@@ -138,12 +138,27 @@ pub(crate) struct MemoryChipState {
     backs_differ: bool,
 }
 
+/// Which mask strategy worked for `SetClockBoostTable` on a GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaskKind {
+    CurveMask,
+    Mask103,
+    ActiveDeltas,
+    FullMask,
+}
+
 /// The NVIDIA backend. See the module docs.
 pub struct NvidiaBackend {
     gpus: Vec<GpuHandle>,
     devices: Vec<GpuDevice>,
     caps_cache: HashMap<usize, GpuCapabilities>,
     thermal_mask: HashMap<usize, u32>,
+    /// Cached `read_rail_mask` per GPU so telemetry and rail reads skip `VOLT_RAILS_GET_INFO`.
+    rail_mask: HashMap<usize, u32>,
+    /// Winning `POWER_SHAPES` index per GPU so telemetry skips rejected layouts.
+    power_rail_shape: HashMap<usize, Option<usize>>,
+    /// Which NVAPI cooler interface (`Legacy` vs `Client`) each GPU responds to.
+    cooler_api: HashMap<usize, crate::wrapper::CoolerApiKind>,
     /// Whether this card's hot spot is read from the Blackwell register: true once the edge check
     /// has passed, false for a card that is not an RTX 50, absent while still unconfirmed. See
     /// `telemetry::blackwell_hotspot`.
@@ -169,8 +184,8 @@ pub struct NvidiaBackend {
     // box does not reuse one card's mask on another (same values on a single GPU).
     curve_mask: HashMap<usize, [u32; 4]>,
     curve_layout: HashMap<usize, (usize, u32)>,
-    /// The delta-write recipe (mask, entry flag) this driver honours, found by probing.
-    write_recipe: HashMap<usize, ([u32; 4], Option<i32>)>,
+    /// The delta-write recipe (mask kind, entry flag) this driver honours, found by probing.
+    write_recipe: HashMap<usize, (MaskKind, Option<i32>)>,
     extra_domain_types: HashMap<usize, Vec<i32>>,
     /// The cards EnableOverclockedPStates has been sent to, once each. The C# kept one flag for the
     /// backend, so on a machine with two cards the second never got it.
@@ -212,6 +227,9 @@ impl NvidiaBackend {
             devices: Vec::new(),
             caps_cache: HashMap::new(),
             thermal_mask: HashMap::new(),
+            rail_mask: HashMap::new(),
+            power_rail_shape: HashMap::new(),
+            cooler_api: HashMap::new(),
             blackwell_hotspot_map: HashMap::new(),
             memory_chips: HashMap::new(),
             tdp_watts: HashMap::new(),
@@ -238,6 +256,11 @@ impl NvidiaBackend {
         self.clock_locks.get(&gpu).copied().unwrap_or_default()
     }
 
+    /// Cached `read_rail_mask` per GPU (0 when the family is absent).
+    pub(super) fn rail_mask_for(&mut self, gpu: usize, g: GpuHandle) -> u32 {
+        *self.rail_mask.entry(gpu).or_insert_with(|| crate::private::read_rail_mask(g))
+    }
+
     /// `Initialize`: NVAPI, the physical GPUs, and each one's identity. Read-only. Idempotent —
     /// the factory initialises while probing and the tuning service initialises again.
     fn initialize_impl(&mut self) -> Result<()> {
@@ -249,10 +272,17 @@ impl NvidiaBackend {
                 "NVAPI could not be initialised. Is the NVIDIA driver installed and is this a 64-bit process?",
             ));
         }
-        let gpus = nvapi::enum_physical_gpus()?;
-        if gpus.is_empty() {
-            return Err(GpuError::new("NVAPI initialised but reported no NVIDIA GPUs."));
-        }
+        let gpus = match nvapi::enum_physical_gpus() {
+            Ok(g) if !g.is_empty() => g,
+            Ok(_) => {
+                let _ = nvapi::unload();
+                return Err(GpuError::new("NVAPI initialised but reported no NVIDIA GPUs."));
+            }
+            Err(e) => {
+                let _ = nvapi::unload();
+                return Err(e.into());
+            }
+        };
         let driver =
             nvapi::driver_version().map(|v| format!("{}.{:02}", v / 100, v % 100)).unwrap_or_else(|_| "unknown".into());
 

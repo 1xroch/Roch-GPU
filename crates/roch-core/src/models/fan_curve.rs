@@ -75,11 +75,15 @@ impl FanCurve {
         Self { points, ..Self::default() }
     }
 
-    fn sorted_points(&self) -> Vec<FanPoint> {
-        let mut pts = self.points.clone();
-        // Stable sort, as LINQ's OrderBy is.
-        pts.sort_by(|a, b| a.temperature_c.partial_cmp(&b.temperature_c).unwrap_or(std::cmp::Ordering::Equal));
-        pts
+    fn sorted_points(&self) -> std::borrow::Cow<'_, [FanPoint]> {
+        if self.points.windows(2).all(|w| w[0].temperature_c <= w[1].temperature_c) {
+            std::borrow::Cow::Borrowed(&self.points)
+        } else {
+            let mut pts = self.points.clone();
+            // Stable sort, as LINQ's OrderBy is.
+            pts.sort_by(|a, b| a.temperature_c.partial_cmp(&b.temperature_c).unwrap_or(std::cmp::Ordering::Equal));
+            std::borrow::Cow::Owned(pts)
+        }
     }
 
     /// Pure interpolation without hysteresis. Public so the UI can draw the curve.
@@ -116,6 +120,9 @@ impl FanCurve {
     /// Stateful evaluation applying hysteresis and minimum step. `None` when no change should be
     /// sent to the GPU.
     pub fn step(&mut self, temperature_c: f64) -> Option<f64> {
+        if !temperature_c.is_finite() {
+            return None;
+        }
         let target = self.evaluate(temperature_c);
 
         if self.last_output.is_nan() {

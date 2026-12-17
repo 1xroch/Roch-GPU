@@ -171,7 +171,18 @@ impl IntelBackend {
         }
         // Only a successful load counts as an attempt: a missing DLL may be retried.
         self.api = Some(Igcl::load()?);
-        self.enumerate().map_err(Into::into)
+        if let Err(e) = self.enumerate() {
+            if let Some(api) = self.api.as_ref()
+                && !self.context.is_null()
+            {
+                let _ = api.call_handle("ctlClose", self.context);
+                self.context = CtlHandle::NULL;
+            }
+            self.cards.clear();
+            self.devices.clear();
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     fn enumerate(&mut self) -> R<()> {
@@ -185,11 +196,14 @@ impl IntelBackend {
         let result = unsafe { init_fn(init.as_mut_ptr(), &mut context) };
         if result != 0 {
             // Older runtimes may not support firmware discovery. Keep tuning available.
+            context = ptr::null_mut();
             init.put(12, igcl::INIT_FLAGS_BASIC);
             // SAFETY: as above.
             let retry = unsafe { init_fn(init.as_mut_ptr(), &mut context) };
-            self.context = CtlHandle(context);
             check(retry, "initialize")?;
+        }
+        if context.is_null() {
+            fail!("Intel initialize returned a null context.");
         }
         self.context = CtlHandle(context);
 
@@ -216,15 +230,23 @@ impl IntelBackend {
         Ok(())
     }
 
-    fn set_scalar(&mut self, gpu: usize, control: usize, name: &str, value: f64) -> R<()> {
+    fn set_scalar(
+        &mut self,
+        gpu: usize,
+        control: usize,
+        name: &'static str,
+        get_fn: &'static str,
+        set_fn: &'static str,
+        value: f64,
+    ) -> R<()> {
         let (api, c) = self.parts(gpu)?;
         c.control(control).validate(value)?;
-        if (get(api, c, name)? - value).abs() < 0.00001 {
+        if (get_with(api, c, name, get_fn)? - value).abs() < 0.00001 {
             return Ok(());
         }
         waiver(api, c)?;
-        api.set_double(&format!("ctlOverclock{name}SetV2"), c.handle, value, &format!("{name} write"))?;
-        let actual = get(api, c, name)?;
+        api.set_double(set_fn, c.handle, value, &format!("{name} write"))?;
+        let actual = get_with(api, c, name, get_fn)?;
         if (actual - value).abs() > 0.00001 {
             fail!("Intel {name} readback mismatch: requested {value}, got {actual}.");
         }
@@ -269,8 +291,8 @@ impl IntelBackend {
 
     fn read_tuning_state_impl(&mut self, gpu: usize) -> R<GpuTuningState> {
         let (api, c) = self.parts(gpu)?;
-        let value = |control: usize, name: &str, scale: f64| -> R<i32> {
-            Ok(if c.control(control).supported { round_even_i32(get(api, c, name)? * scale) } else { 0 })
+        let value = |control: usize, name: &'static str, get_fn: &'static str, scale: f64| -> R<i32> {
+            Ok(if c.control(control).supported { round_even_i32(get_with(api, c, name, get_fn)? * scale) } else { 0 })
         };
         let mut mode = FanMode::Auto;
         let mut percent = 0;
@@ -313,11 +335,26 @@ impl IntelBackend {
         Ok(GpuTuningState {
             locked_clock_min_mhz: round_even_i32(clock_range.0),
             locked_clock_max_mhz: round_even_i32(clock_range.1),
-            core_offset_mhz: value(GPU_FREQUENCY_OFFSET, "GpuFrequencyOffset", 1.0)?,
-            memory_offset_mhz: value(VRAM_MEM_SPEED_LIMIT, "VramMemSpeedLimit", 1000.0)?,
-            voltage_boost_percent: value(GPU_VOLTAGE_OFFSET, "GpuMaxVoltageOffset", 1.0)?,
-            power_limit_percent: value(POWER_LIMIT, "PowerLimit", 1.0)?,
-            temp_limit_c: value(TEMPERATURE_LIMIT, "TemperatureLimit", 1.0)?,
+            core_offset_mhz: value(
+                GPU_FREQUENCY_OFFSET,
+                "GpuFrequencyOffset",
+                "ctlOverclockGpuFrequencyOffsetGetV2",
+                1.0,
+            )?,
+            memory_offset_mhz: value(
+                VRAM_MEM_SPEED_LIMIT,
+                "VramMemSpeedLimit",
+                "ctlOverclockVramMemSpeedLimitGetV2",
+                1000.0,
+            )?,
+            voltage_boost_percent: value(
+                GPU_VOLTAGE_OFFSET,
+                "GpuMaxVoltageOffset",
+                "ctlOverclockGpuMaxVoltageOffsetGetV2",
+                1.0,
+            )?,
+            power_limit_percent: value(POWER_LIMIT, "PowerLimit", "ctlOverclockPowerLimitGetV2", 1.0)?,
+            temp_limit_c: value(TEMPERATURE_LIMIT, "TemperatureLimit", "ctlOverclockTemperatureLimitGetV2", 1.0)?,
             fan_manual: mode == FanMode::Fixed,
             fan_percent: percent,
             detected_fan_mode: Some(mode),
@@ -346,7 +383,8 @@ impl IntelBackend {
         if !c.caps.can_edit_vf_curve {
             fail!("Intel V/F editing is unavailable.");
         }
-        let mut points = curve(api, c.handle, igcl::VF_CURVE_STOCK)?;
+        let stock = curve(api, c.handle, igcl::VF_CURVE_STOCK)?;
+        let mut points = stock.clone();
         let mut seen = HashSet::new();
         for t in targets {
             let Ok(index) = usize::try_from(t.index) else { fail!("Invalid Intel curve point index or voltage.") };
@@ -358,16 +396,18 @@ impl IntelBackend {
             c.control(VF_CURVE_FREQUENCY_LIMIT).validate(t.live_mhz as f64)?;
             points[index].frequency = t.live_mhz as u32;
         }
-        let stock = curve(api, c.handle, igcl::VF_CURVE_STOCK)?;
-        if points.len() == stock.len() && same_frequencies(&points, &stock) {
+        if same_frequencies(&points, &stock) {
             // A zero global offset clears a custom table without re-interpolating a stale voltage
             // grid. Writing stock points directly can shift frequencies.
             waiver(api, c)?;
             api.set_double("ctlOverclockGpuFrequencyOffsetSetV2", c.handle, 0.0, "clear custom V/F curve")?;
-            for _ in 0..POLL_ATTEMPTS {
+            for attempt in 0..POLL_ATTEMPTS {
                 thread::sleep(POLL_INTERVAL);
-                if same_frequencies(&curve(api, c.handle, igcl::VF_CURVE_LIVE)?, &stock) {
-                    return Ok(());
+                match curve(api, c.handle, igcl::VF_CURVE_LIVE) {
+                    Ok(live) if same_frequencies(&live, &stock) => return Ok(()),
+                    Ok(_) => {}
+                    Err(Fault::Backend(_)) if attempt < POLL_ATTEMPTS - 1 => {}
+                    Err(e) => return Err(e),
                 }
             }
             fail!("Intel could not confirm that the custom curve was cleared.");
@@ -411,12 +451,16 @@ impl IntelBackend {
         for &fan in &c.fans {
             check(api.call_buffer("ctlFanSetSpeedTableMode", fan, &mut table)?, "fan curve write")?;
             let mut verified = false;
-            for _ in 0..POLL_ATTEMPTS {
+            for attempt in 0..POLL_ATTEMPTS {
                 if verified {
                     break;
                 }
                 thread::sleep(POLL_INTERVAL);
-                let cfg = api.read(fan, "ctlFanGetConfig", igcl::FAN_CONFIG_SIZE, 0)?;
+                let cfg = match api.read(fan, "ctlFanGetConfig", igcl::FAN_CONFIG_SIZE, 0) {
+                    Ok(cfg) => cfg,
+                    Err(Fault::Backend(_)) if attempt < POLL_ATTEMPTS - 1 => continue,
+                    Err(e) => return Err(e),
+                };
                 verified = cfg.int(8) == 2
                     && cfg.int(36) == point_count
                     && (0..point_count.max(0) as usize).all(|j| {
@@ -438,35 +482,82 @@ impl IntelBackend {
         if !c.caps.can_set_fan_speed {
             fail!("Intel fan control is unavailable through this driver.");
         }
+        let mut errors = Vec::new();
         for &fan in &c.fans {
-            check(api.call_handle("ctlFanSetDefaultMode", fan)?, "restore automatic fans")?;
+            if let Err(e) = check(api.call_handle("ctlFanSetDefaultMode", fan)?, "restore automatic fans") {
+                match e {
+                    Fault::Backend(m) => {
+                        errors.push(m);
+                        continue;
+                    }
+                    Fault::MissingExport(_) => return Err(e),
+                }
+            }
             let mut verified = false;
-            for _ in 0..POLL_ATTEMPTS {
+            for attempt in 0..POLL_ATTEMPTS {
                 if verified {
                     break;
                 }
                 thread::sleep(POLL_INTERVAL);
-                verified = api.read(fan, "ctlFanGetConfig", igcl::FAN_CONFIG_SIZE, 0)?.int(8) == 0;
+                match api.read(fan, "ctlFanGetConfig", igcl::FAN_CONFIG_SIZE, 0) {
+                    Ok(cfg) => verified = cfg.int(8) == 0,
+                    Err(Fault::Backend(_)) if attempt < POLL_ATTEMPTS - 1 => {}
+                    Err(Fault::Backend(m)) => {
+                        errors.push(m);
+                        verified = true;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if !verified {
-                fail!("Intel automatic fan mode did not pass readback verification.");
+                errors.push("Intel automatic fan mode did not pass readback verification.".into());
             }
+        }
+        if !errors.is_empty() {
+            fail!("{}", errors.join(" | "));
         }
         Ok(())
     }
 
     fn reset_to_defaults_impl(&mut self, gpu: usize) -> R<()> {
-        let (api, c) = self.parts(gpu)?;
-        waiver(api, c)?;
-        check(api.call_handle("ctlOverclockResetToDefault", c.handle)?, "restore tuning defaults")?;
-        let (lock, fans) = (c.caps.can_lock_clocks, c.caps.can_set_fan_speed);
-        if lock {
-            self.set_clock_range_impl(gpu, 0, 0)?;
+        let mut errors = Vec::new();
+        let (lock, fans) = {
+            let (api, c) = self.parts(gpu)?;
+            let flags = (c.caps.can_lock_clocks, c.caps.can_set_fan_speed);
+            let res = waiver(api, c).and_then(|()| {
+                check(api.call_handle("ctlOverclockResetToDefault", c.handle)?, "restore tuning defaults")
+            });
+            if let Err(e) = res {
+                match e {
+                    Fault::Backend(m) => errors.push(m),
+                    Fault::MissingExport(_) => return Err(e),
+                }
+            }
+            flags
+        };
+        if lock && let Err(e) = self.set_clock_range_impl(gpu, 0, 0) {
+            match e {
+                Fault::Backend(m) => errors.push(m),
+                Fault::MissingExport(_) => return Err(e),
+            }
         }
-        if fans {
-            self.set_fan_auto_impl(gpu)?;
+        if fans && let Err(e) = self.set_fan_auto_impl(gpu) {
+            match e {
+                Fault::Backend(m) => errors.push(m),
+                Fault::MissingExport(_) => return Err(e),
+            }
+        }
+        if !errors.is_empty() {
+            fail!("Reset partially failed: {}", errors.join(" | "));
         }
         Ok(())
+    }
+
+    fn read_temperature_only_impl(&mut self, gpu: usize) -> R<GpuTelemetry> {
+        let (api, c) = self.parts(gpu)?;
+        let b =
+            api.read(c.handle, "ctlPowerTelemetryGetV2", igcl::POWER_TELEMETRY_SIZE, igcl::POWER_TELEMETRY_VERSION)?;
+        Ok(GpuTelemetry { temperature_c: sensor(b.bytes(), 104), ..GpuTelemetry::default() })
     }
 
     fn read_telemetry_impl(&mut self, gpu: usize) -> R<GpuTelemetry> {
@@ -478,9 +569,12 @@ impl IntelBackend {
         let dt = time - c.time;
         let power = rate(energy, c.energy, dt);
         let load = rate(activity, c.activity, dt) * 100.0;
-        c.time = time;
-        c.energy = energy;
-        c.activity = activity;
+        let advance = time.is_finite() && (dt > 0.0 || !c.time.is_finite());
+        if advance {
+            c.time = time;
+            c.energy = energy;
+            c.activity = activity;
+        }
         let fans: Vec<f64> = (0..5).map(|j| sensor(b, 680 + j * 24)).filter(|v| v.is_finite()).collect();
 
         let (mut used, mut available, mut memory_read) = (0.0, 0.0, false);
@@ -512,7 +606,9 @@ impl IntelBackend {
                        scale: f64| {
             let current = sensor(b, offset);
             let value = rate(current, *previous, dt) * scale;
-            *previous = current;
+            if advance {
+                *previous = current;
+            }
             if current.is_finite() {
                 extras.push(SupplementalSensor::new(key, name, unit, value));
             }
@@ -534,21 +630,16 @@ impl IntelBackend {
                 ));
             }
         }
-        const LIMITS: [(usize, &str, &str); 5] = [
-            (200, "power", "Power"),
-            (201, "thermal", "Thermal"),
-            (202, "current", "Current"),
-            (203, "voltage", "Voltage"),
-            (204, "utilization", "Utilization"),
+        const LIMITS: [(usize, &str, &str, &str); 5] = [
+            (200, "intel-limit-power", "Power limit active", "Power"),
+            (201, "intel-limit-thermal", "Thermal limit active", "Thermal"),
+            (202, "intel-limit-current", "Current limit active", "Current"),
+            (203, "intel-limit-voltage", "Voltage limit active", "Voltage"),
+            (204, "intel-limit-utilization", "Utilization limit active", "Utilization"),
         ];
         let flag = |at: usize| b.get(at).is_some_and(|&v| v != 0);
-        for (offset, key, name) in LIMITS {
-            extras.push(SupplementalSensor::new(
-                format!("intel-limit-{key}"),
-                format!("{name} limit active"),
-                "state",
-                if flag(offset) { 1.0 } else { 0.0 },
-            ));
+        for (offset, key, label, _) in LIMITS {
+            extras.push(SupplementalSensor::new(key, label, "state", if flag(offset) { 1.0 } else { 0.0 }));
         }
         for &(handle, kind) in &c.temperatures {
             let name = match kind {
@@ -593,8 +684,8 @@ impl IntelBackend {
 
         let limit_reason = LIMITS
             .iter()
-            .filter(|(offset, _, _)| flag(*offset))
-            .map(|(_, _, name)| *name)
+            .filter(|(offset, _, _, _)| flag(*offset))
+            .map(|(_, _, _, name)| *name)
             .collect::<Vec<_>>()
             .join(" / ");
         Ok(GpuTelemetry {
@@ -637,9 +728,16 @@ impl Drop for IntelBackend {
 
 /// Everything discovered about one discrete Arc card. Read-only: no tuning call is made here.
 fn probe_card(api: &Igcl, h: CtlHandle, props: &Buf, index: usize) -> R<(GpuDevice, Card)> {
-    let oc = api.read(h, "ctlOverclockGetProperties", igcl::OC_PROPERTIES_SIZE, igcl::OC_PROPERTIES_VERSION)?;
-    let controls: Vec<Control> = (0..igcl::OC_CONTROL_COUNT).map(|i| Control::read(oc.bytes(), i)).collect();
-    let has = |i: usize, units: i32| oc.byte(5) != 0 && controls[i].supported && controls[i].units == units;
+    let oc = swallow(api.read(h, "ctlOverclockGetProperties", igcl::OC_PROPERTIES_SIZE, igcl::OC_PROPERTIES_VERSION))?;
+    let oc_supported = oc.as_ref().is_some_and(|b| b.byte(5) != 0);
+    let controls: Vec<Control> = match oc.as_ref() {
+        Some(b) => (0..igcl::OC_CONTROL_COUNT).map(|i| Control::read(b.bytes(), i)).collect(),
+        None => vec![
+            Control { supported: false, units: -1, min: 0.0, max: 0.0, step: 1.0, default: 0.0 };
+            igcl::OC_CONTROL_COUNT
+        ],
+    };
+    let has = |i: usize, units: i32| oc_supported && controls[i].supported && controls[i].units == units;
     let fans = swallow(api.handles("ctlEnumFans", h))?.unwrap_or_default();
     let memory = swallow(api.handles("ctlEnumMemoryModules", h))?.unwrap_or_default();
     let temperatures = swallow((|| -> R<Vec<(CtlHandle, i32)>> {
@@ -663,17 +761,22 @@ fn probe_card(api: &Igcl, h: CtlHandle, props: &Buf, index: usize) -> R<(GpuDevi
     }
 
     let mut fan_control = !fans.is_empty();
-    let mut fan_points = 32;
+    let mut fan_points = if fans.is_empty() { 0 } else { 32 };
     for &fan in &fans {
-        let p = api.read(fan, "ctlFanGetProperties", igcl::FAN_PROPERTIES_SIZE, 0)?;
+        let Some(p) = swallow(api.read(fan, "ctlFanGetProperties", igcl::FAN_PROPERTIES_SIZE, 0))? else {
+            fan_control = false;
+            continue;
+        };
         // B60 32.0.101.9030 advertises RPM/fixed only, yet exposes and accepts percent tables
         // (verified on hardware). An existing percent table is also evidence of support; no
         // probing writes during initialization.
-        let cfg = api.read(fan, "ctlFanGetConfig", igcl::FAN_CONFIG_SIZE, 0)?;
-        let count = cfg.int(36);
-        let percent_table = cfg.int(8) == 2
-            && (2..=32).contains(&count)
-            && (0..count as usize).all(|j| cfg.int(64 + j * igcl::FAN_POINT_SIZE) == 1);
+        let cfg = swallow(api.read(fan, "ctlFanGetConfig", igcl::FAN_CONFIG_SIZE, 0))?;
+        let percent_table = cfg.as_ref().is_some_and(|cfg| {
+            let count = cfg.int(36);
+            cfg.int(8) == 2
+                && (2..=32).contains(&count)
+                && (0..count as usize).all(|j| cfg.int(64 + j * igcl::FAN_POINT_SIZE) == 1)
+        });
         let b60_table = props.int(68) == B60_DEVICE_ID && p.int(20) == 10;
         // Table mode + percent units, or the evidence above.
         fan_control &= p.byte(5) != 0 && (((p.int(8) & 4) != 0 && (p.int(12) & 2) != 0) || percent_table || b60_table);
@@ -713,44 +816,51 @@ fn probe_card(api: &Igcl, h: CtlHandle, props: &Buf, index: usize) -> R<(GpuDevi
         Ok(())
     })())?;
 
+    let can_core = has(GPU_FREQUENCY_OFFSET, UNITS_MHZ);
+    let can_mem = has(VRAM_MEM_SPEED_LIMIT, UNITS_GBPS);
+    let can_power = has(POWER_LIMIT, UNITS_PERCENT);
+    let can_temp = has(TEMPERATURE_LIMIT, UNITS_PERCENT);
+    let can_volt = has(GPU_VOLTAGE_OFFSET, UNITS_PERCENT);
+    let has_vf_freq = has(VF_CURVE_FREQUENCY_LIMIT, UNITS_MHZ);
+    let has_vf_volt = has(VF_CURVE_VOLTAGE_LIMIT, UNITS_MILLIVOLTS);
     let ctl = |i: usize| controls[i];
     let caps = GpuCapabilities {
         can_lock_clocks: !core_frequency.is_null(),
         clock_lock_min_mhz: frequency_min,
         clock_lock_max_mhz: frequency_max,
-        can_set_core_offset: has(GPU_FREQUENCY_OFFSET, UNITS_MHZ),
-        core_offset_min_mhz: ctl(GPU_FREQUENCY_OFFSET).min as i32,
-        core_offset_max_mhz: ctl(GPU_FREQUENCY_OFFSET).max as i32,
-        core_offset_step_mhz: (ctl(GPU_FREQUENCY_OFFSET).step as i32).max(1),
+        can_set_core_offset: can_core,
+        core_offset_min_mhz: if can_core { ctl(GPU_FREQUENCY_OFFSET).min as i32 } else { 0 },
+        core_offset_max_mhz: if can_core { ctl(GPU_FREQUENCY_OFFSET).max as i32 } else { 0 },
+        core_offset_step_mhz: if can_core { (ctl(GPU_FREQUENCY_OFFSET).step as i32).max(1) } else { 1 },
         // Memory is an absolute speed limit in Gbps; the UI works in Mbps.
-        can_set_memory_offset: has(VRAM_MEM_SPEED_LIMIT, UNITS_GBPS),
+        can_set_memory_offset: can_mem,
         memory_clock_is_absolute: true,
         memory_clock_unit: "Mbps".into(),
-        memory_offset_min_mhz: round_even_i32(ctl(VRAM_MEM_SPEED_LIMIT).min * 1000.0),
-        memory_offset_max_mhz: round_even_i32(ctl(VRAM_MEM_SPEED_LIMIT).max * 1000.0),
-        memory_clock_default_mhz: round_even_i32(ctl(VRAM_MEM_SPEED_LIMIT).default * 1000.0),
-        can_set_power_limit: has(POWER_LIMIT, UNITS_PERCENT),
-        power_limit_min_percent: ctl(POWER_LIMIT).min as i32,
-        power_limit_max_percent: ctl(POWER_LIMIT).max as i32,
-        power_limit_default_percent: ctl(POWER_LIMIT).default as i32,
+        memory_offset_min_mhz: if can_mem { round_even_i32(ctl(VRAM_MEM_SPEED_LIMIT).min * 1000.0) } else { 0 },
+        memory_offset_max_mhz: if can_mem { round_even_i32(ctl(VRAM_MEM_SPEED_LIMIT).max * 1000.0) } else { 0 },
+        memory_clock_default_mhz: if can_mem { round_even_i32(ctl(VRAM_MEM_SPEED_LIMIT).default * 1000.0) } else { 0 },
+        can_set_power_limit: can_power,
+        power_limit_min_percent: if can_power { ctl(POWER_LIMIT).min as i32 } else { 0 },
+        power_limit_max_percent: if can_power { ctl(POWER_LIMIT).max as i32 } else { 0 },
+        power_limit_default_percent: if can_power { ctl(POWER_LIMIT).default as i32 } else { 0 },
         // Temperature limit is a percentage of thermal margin, not °C.
-        can_set_temp_limit: has(TEMPERATURE_LIMIT, UNITS_PERCENT),
+        can_set_temp_limit: can_temp,
         temp_limit_is_percent: true,
-        temp_limit_min_c: ctl(TEMPERATURE_LIMIT).min as i32,
-        temp_limit_max_c: ctl(TEMPERATURE_LIMIT).max as i32,
-        temp_limit_default_c: ctl(TEMPERATURE_LIMIT).default as i32,
+        temp_limit_min_c: if can_temp { ctl(TEMPERATURE_LIMIT).min as i32 } else { 0 },
+        temp_limit_max_c: if can_temp { ctl(TEMPERATURE_LIMIT).max as i32 } else { 0 },
+        temp_limit_default_c: if can_temp { ctl(TEMPERATURE_LIMIT).default as i32 } else { 0 },
         voltage_style: VoltageControlStyle::Percent,
-        can_set_voltage_boost: has(GPU_VOLTAGE_OFFSET, UNITS_PERCENT),
+        can_set_voltage_boost: can_volt,
         can_read_voltage: true,
-        voltage_boost_min_percent: ctl(GPU_VOLTAGE_OFFSET).min as i32,
-        voltage_boost_max_percent: ctl(GPU_VOLTAGE_OFFSET).max as i32,
-        voltage_boost_default_percent: ctl(GPU_VOLTAGE_OFFSET).default as i32,
+        voltage_boost_min_percent: if can_volt { ctl(GPU_VOLTAGE_OFFSET).min as i32 } else { 0 },
+        voltage_boost_max_percent: if can_volt { ctl(GPU_VOLTAGE_OFFSET).max as i32 } else { 0 },
+        voltage_boost_default_percent: if can_volt { ctl(GPU_VOLTAGE_OFFSET).default as i32 } else { 0 },
         can_edit_vf_curve: curve_editable,
-        vf_curve_step_mhz: (ctl(VF_CURVE_FREQUENCY_LIMIT).step as i32).max(1),
-        vf_curve_min_mhz: ctl(VF_CURVE_FREQUENCY_LIMIT).min as i32,
-        vf_curve_max_mhz: ctl(VF_CURVE_FREQUENCY_LIMIT).max as i32,
-        min_voltage_mv: ctl(VF_CURVE_VOLTAGE_LIMIT).min as i32,
-        max_voltage_mv: ctl(VF_CURVE_VOLTAGE_LIMIT).max as i32,
+        vf_curve_step_mhz: if has_vf_freq { (ctl(VF_CURVE_FREQUENCY_LIMIT).step as i32).max(1) } else { 1 },
+        vf_curve_min_mhz: if has_vf_freq { ctl(VF_CURVE_FREQUENCY_LIMIT).min as i32 } else { 0 },
+        vf_curve_max_mhz: if has_vf_freq { ctl(VF_CURVE_FREQUENCY_LIMIT).max as i32 } else { 0 },
+        min_voltage_mv: if has_vf_volt { ctl(VF_CURVE_VOLTAGE_LIMIT).min as i32 } else { 0 },
+        max_voltage_mv: if has_vf_volt { ctl(VF_CURVE_VOLTAGE_LIMIT).max as i32 } else { 0 },
         can_set_fan_speed: fan_control && fan_points >= 2,
         fan_curve_is_hardware: true,
         can_read_hardware_fan_curve: true,
@@ -765,8 +875,7 @@ fn probe_card(api: &Igcl, h: CtlHandle, props: &Buf, index: usize) -> R<(GpuDevi
     };
 
     let driver = props.u64(32);
-    let name =
-        String::from_utf8_lossy(props.bytes().get(88..188).unwrap_or_default()).trim_end_matches('\0').to_string();
+    let name = roch_core::native::c_str(props.bytes().get(88..188).unwrap_or_default());
     let version =
         format!("{}.{}.{}.{}", driver >> 48, (driver >> 32) & 0xffff, (driver >> 16) & 0xffff, driver & 0xffff);
     let mut bios = String::new();
@@ -799,6 +908,7 @@ fn probe_card(api: &Igcl, h: CtlHandle, props: &Buf, index: usize) -> R<(GpuDevi
     };
     let memory_refs: Vec<&[u8]> = memory_properties.iter().map(Buf::bytes).collect();
     let mut graphics = decode_graphics(&device, props.bytes(), &memory_refs);
+    device.board_vendor = graphics.board_manufacturer.clone();
     let pci = (|| -> R<Buf> {
         let mut pci = Buf::data(igcl::PCI_PROPERTIES_SIZE, 0);
         pci.put(8, igcl::PCI_NESTED_SIZE);
@@ -808,6 +918,7 @@ fn probe_card(api: &Igcl, h: CtlHandle, props: &Buf, index: usize) -> R<(GpuDevi
     })();
     if let Some(pci) = swallow(pci)? {
         let (interface, address, rebar) = decode_pci(pci.bytes());
+        device.pci_bus = GpuIdentity::pci_bus_number(&address);
         device.bus_id = address.clone();
         graphics.bus_address = address;
         graphics.bus_interface = interface;
@@ -837,8 +948,8 @@ fn probe_card(api: &Igcl, h: CtlHandle, props: &Buf, index: usize) -> R<(GpuDevi
 }
 
 /// `ctlOverclock{name}GetV2`, rejecting non-finite values.
-fn get(api: &Igcl, c: &Card, name: &str) -> R<f64> {
-    let value = api.get_double(&format!("ctlOverclock{name}GetV2"), c.handle, &format!("{name} read"))?;
+fn get_with(api: &Igcl, c: &Card, name: &'static str, get_fn: &'static str) -> R<f64> {
+    let value = api.get_double(get_fn, c.handle, &format!("{name} read"))?;
     if !value.is_finite() {
         fail!("Intel returned a non-finite tuning value.");
     }
@@ -1057,31 +1168,70 @@ impl GpuBackend for IntelBackend {
         Ok(self.read_telemetry_impl(gpu)?)
     }
 
+    fn read_temperature_only(&mut self, gpu: usize) -> roch_core::Result<GpuTelemetry> {
+        Ok(self.read_temperature_only_impl(gpu)?)
+    }
+
     fn read_tuning_state(&mut self, gpu: usize) -> roch_core::Result<GpuTuningState> {
         Ok(self.read_tuning_state_impl(gpu)?)
     }
 
     fn set_core_offset(&mut self, gpu: usize, offset_mhz: i32) -> roch_core::Result<()> {
-        Ok(self.set_scalar(gpu, GPU_FREQUENCY_OFFSET, "GpuFrequencyOffset", offset_mhz as f64)?)
+        Ok(self.set_scalar(
+            gpu,
+            GPU_FREQUENCY_OFFSET,
+            "GpuFrequencyOffset",
+            "ctlOverclockGpuFrequencyOffsetGetV2",
+            "ctlOverclockGpuFrequencyOffsetSetV2",
+            offset_mhz as f64,
+        )?)
     }
 
     /// Intel's memory control is an absolute speed limit: `offset_mhz` is the target in Mbps.
     fn set_memory_offset(&mut self, gpu: usize, offset_mhz: i32) -> roch_core::Result<()> {
-        Ok(self.set_scalar(gpu, VRAM_MEM_SPEED_LIMIT, "VramMemSpeedLimit", offset_mhz as f64 / 1000.0)?)
+        Ok(self.set_scalar(
+            gpu,
+            VRAM_MEM_SPEED_LIMIT,
+            "VramMemSpeedLimit",
+            "ctlOverclockVramMemSpeedLimitGetV2",
+            "ctlOverclockVramMemSpeedLimitSetV2",
+            offset_mhz as f64 / 1000.0,
+        )?)
     }
 
     fn set_power_limit(&mut self, gpu: usize, percent: i32) -> roch_core::Result<()> {
-        Ok(self.set_scalar(gpu, POWER_LIMIT, "PowerLimit", percent as f64)?)
+        Ok(self.set_scalar(
+            gpu,
+            POWER_LIMIT,
+            "PowerLimit",
+            "ctlOverclockPowerLimitGetV2",
+            "ctlOverclockPowerLimitSetV2",
+            percent as f64,
+        )?)
     }
 
     /// Intel's temperature limit is a percentage of thermal margin, not °C.
     fn set_temp_limit(&mut self, gpu: usize, celsius: i32) -> roch_core::Result<()> {
-        Ok(self.set_scalar(gpu, TEMPERATURE_LIMIT, "TemperatureLimit", celsius as f64)?)
+        Ok(self.set_scalar(
+            gpu,
+            TEMPERATURE_LIMIT,
+            "TemperatureLimit",
+            "ctlOverclockTemperatureLimitGetV2",
+            "ctlOverclockTemperatureLimitSetV2",
+            celsius as f64,
+        )?)
     }
 
     /// Intel's voltage limit, as a percentage of voltage headroom.
     fn set_voltage_boost(&mut self, gpu: usize, percent: i32) -> roch_core::Result<()> {
-        Ok(self.set_scalar(gpu, GPU_VOLTAGE_OFFSET, "GpuMaxVoltageOffset", percent as f64)?)
+        Ok(self.set_scalar(
+            gpu,
+            GPU_VOLTAGE_OFFSET,
+            "GpuMaxVoltageOffset",
+            "ctlOverclockGpuMaxVoltageOffsetGetV2",
+            "ctlOverclockGpuMaxVoltageOffsetSetV2",
+            percent as f64,
+        )?)
     }
 
     fn set_voltage_curve_offset(

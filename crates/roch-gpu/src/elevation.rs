@@ -41,11 +41,46 @@ pub fn is_elevated() -> bool {
     true
 }
 
-/// The argument string for the relaunch: arguments containing a space are quoted, the rest pass
-/// through (the C# joined them the same way).
+/// Quote one argument for Windows `CommandLineToArgvW` / `ShellExecuteExW`.
+#[cfg(any(windows, test))]
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// The argument string for the relaunch: arguments needing quoting follow Windows
+/// `CommandLineToArgvW` rules so embedded spaces, quotes, and trailing backslashes survive UAC.
 #[cfg(any(windows, test))]
 pub fn join_args(args: &[String]) -> String {
-    args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ")
+    args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ")
 }
 
 /// Start an elevated copy with the same arguments. True when it was started and this one should
@@ -90,5 +125,12 @@ mod tests {
         let args = vec!["--apply-profile".to_string(), "Slot 1".into(), "--minimized".into()];
         assert_eq!(join_args(&args), "--apply-profile \"Slot 1\" --minimized");
         assert_eq!(join_args(&[]), "");
+    }
+
+    #[test]
+    fn relaunch_escapes_quotes_tabs_empty_and_trailing_backslashes() {
+        let args =
+            vec!["".to_string(), "a\tb".into(), "say \"hi\"".into(), r"C:\My Profiles\".into(), r#"a\"b"#.into()];
+        assert_eq!(join_args(&args), "\"\" \"a\tb\" \"say \\\"hi\\\"\" \"C:\\My Profiles\\\\\" \"a\\\\\\\"b\"");
     }
 }

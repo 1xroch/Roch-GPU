@@ -100,6 +100,8 @@ pub struct RochApp {
     hide_after_frames: u8,
     #[cfg(not(windows))]
     asked_for_frames: bool,
+    #[cfg(not(windows))]
+    last_view_check: Instant,
     really_close: bool,
     dialog: Option<Dialog>,
     content_height: f32,
@@ -129,7 +131,7 @@ impl RochApp {
         let ctx = cc.egui_ctx.clone();
         let settings = shared.settings().clone();
         let prefs = Prefs::from_json(&settings.ui_preferences, settings.dark_mode, settings.poll_interval_ms);
-        let dark = prefs.theme.is_dark(native::system_dark());
+        let dark = prefs.theme.is_dark(prefs.theme == ThemeMode::System && native::system_dark());
         theme::install_fonts(&ctx, &prefs.font_family);
         theme::apply(&ctx, &prefs, dark);
         ctx.set_zoom_factor(prefs.ui_scale);
@@ -186,6 +188,8 @@ impl RochApp {
             hide_after_frames: 0,
             #[cfg(not(windows))]
             asked_for_frames: false,
+            #[cfg(not(windows))]
+            last_view_check: Instant::now() - Duration::from_secs(1),
             really_close: false,
             dialog: None,
             content_height: main_window::MIN_HEIGHT,
@@ -203,9 +207,9 @@ impl RochApp {
             app.minimize_to_tray(&ctx);
         }
         if auto_monitor {
-            // Starting out of sight on the scratchpad, it opens when the window comes back, like one
-            // that was open when the window was hidden.
-            if cfg!(not(windows)) && app.hidden {
+            // Starting out of sight (tray or scratchpad), it opens when the window comes back,
+            // like one that was open when the window was hidden.
+            if app.hidden {
                 app.hidden_children.monitor = true;
             } else {
                 app.set_monitor_open(true);
@@ -249,9 +253,13 @@ impl RochApp {
     /// Whether there is somewhere to hide the windows, so that minimizing can leave nothing on screen.
     fn can_hide(&self) -> bool {
         #[cfg(windows)]
-        return self.tray.is_some();
+        {
+            self.tray.is_some()
+        }
         #[cfg(not(windows))]
-        native::can_hide_in_scratchpad()
+        {
+            native::can_hide_in_scratchpad()
+        }
     }
 
     fn restore_from_tray(&mut self, ctx: &Context) {
@@ -262,6 +270,12 @@ impl RochApp {
         if self.hidden {
             self.hidden = false;
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            if self.prefs.theme == ThemeMode::System {
+                self.last_system_check = Instant::now();
+                if native::system_dark() != self.dark {
+                    self.apply_preferences(ctx);
+                }
+            }
             let h = std::mem::take(&mut self.hidden_children);
             if h.monitor {
                 self.set_monitor_open(true);
@@ -376,7 +390,13 @@ impl RochApp {
         {
             if let Some(tray) = &mut self.tray {
                 // C# custom "0" formats: exact ties round away from zero.
-                let n = |v: f64| roch_core::util::dotnet_custom(v, 0, 0);
+                let n = |v: f64| {
+                    if !v.is_finite() {
+                        return "—".to_string();
+                    }
+                    let s = roch_core::util::dotnet_custom(v, 0, 0);
+                    if s == "-0" { "0".to_string() } else { s }
+                };
                 tray.set_tooltip(&format!(
                     "Roch GPU — {}°C, {} MHz, fan {}%",
                     n(t.temperature_c),
@@ -453,18 +473,15 @@ impl RochApp {
                 }
             }
             MainAction::ToggleInfo => {
-                self.info_window = if self.info_window.is_none() {
-                    Some(InfoWindow::new(&self.shared.service.read_graphics_info()))
-                } else {
-                    None
-                };
+                self.info_window =
+                    if self.info_window.is_none() { Some(InfoWindow::new(self.vm.graphics_info())) } else { None };
             }
             MainAction::OpenLog => {
                 let path = self.shared.log_path();
-                if !path.exists() {
-                    let _ = std::fs::write(&path, "");
+                if std::fs::OpenOptions::new().create(true).append(true).open(&path).is_ok() {
+                    roch_core::services::profile_store::storage_root::restore_owner(&path);
                 }
-                if let Err(e) = native::shell_open(&path.to_string_lossy()) {
+                if let Err(e) = native::shell_open_path(&path) {
                     self.vm.report(format!("Could not open the log: {e}"), true);
                 }
             }
@@ -607,7 +624,9 @@ impl RochApp {
     }
 
     fn preferences_tick(&mut self, ctx: &Context) {
-        self.window_maintenance.update(ctx, "Roch GPU", self.prefs.opacity);
+        if !self.hidden {
+            self.window_maintenance.update(ctx, "Roch GPU", self.prefs.opacity);
+        }
         if !self.root_position_restored {
             self.root_position_restored = true;
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.prefs.always_on_top {
@@ -623,9 +642,9 @@ impl RochApp {
                 self.window_maintenance.position_restored();
             }
         }
-        // Asking is a new process on Linux, so not every 2 s for a window nobody can see. It asks again
-        // as soon as the window is back.
-        if self.prefs.theme == ThemeMode::System && (cfg!(windows) || !self.hidden) {
+        // Skip system theme polling while hidden in the tray/scratchpad; restore_from_tray checks
+        // immediately when the window comes back.
+        if self.prefs.theme == ThemeMode::System && !self.hidden {
             if self.last_system_check.elapsed() >= Duration::from_secs(2) {
                 self.last_system_check = Instant::now();
                 if native::system_dark() != self.dark {
@@ -634,20 +653,34 @@ impl RochApp {
             }
             ctx.request_repaint_after(Duration::from_secs(2));
         }
-        if self.prefs.remember_positions && self.last_position_sample.elapsed() >= Duration::from_secs(1) {
+        if !self.hidden
+            && self.prefs.remember_positions
+            && self.last_position_sample.elapsed() >= Duration::from_secs(1)
+        {
             self.last_position_sample = Instant::now();
+            let mut open_titles: Vec<&'static str> = Vec::with_capacity(7);
+            open_titles.push("Roch GPU");
+            if self.settings_window.is_some() {
+                open_titles.push("Roch GPU — Settings");
+            }
+            if self.monitor.is_some() {
+                open_titles.push("Roch GPU — Telemetry");
+            }
+            if self.info_window.is_some() {
+                open_titles.push(InfoWindow::TITLE);
+            }
+            if self.xoc.is_some() {
+                open_titles.push("XOC");
+            }
+            if self.fan.is_some() {
+                open_titles.push("Fan Control");
+            }
+            if self.curve.is_some() {
+                open_titles.push("Voltage / Frequency curve");
+            }
             let mut changed = false;
-            for title in [
-                "Roch GPU",
-                "Roch GPU — Settings",
-                "Roch GPU — Telemetry",
-                InfoWindow::TITLE,
-                "XOC",
-                "Fan Control",
-                "Voltage / Frequency curve",
-            ] {
-                if let Some(position) = native::window_position(title)
-                    && self.sampled_positions.insert(title.into(), position) != Some(position)
+            for (title, position) in native::window_positions(&open_titles) {
+                if self.sampled_positions.insert(title.into(), position) != Some(position)
                     && self.prefs.positions.get(title) != Some(&position)
                 {
                     self.prefs.positions.insert(title.into(), position);
@@ -829,8 +862,16 @@ impl eframe::App for RochApp {
         // it, which is how the app learns of Super+S or anything else that brought it back. It stays on
         // the scratchpad, so the same key can hide it again.
         #[cfg(not(windows))]
-        if self.hidden && self.hide_after_frames == 0 && native::back_in_view() {
-            self.restore_from_tray(&ctx);
+        if self.hidden && self.hide_after_frames == 0 {
+            if self.last_view_check.elapsed() >= Duration::from_millis(250) {
+                self.last_view_check = Instant::now();
+                if native::back_in_view() {
+                    self.restore_from_tray(&ctx);
+                }
+            }
+            if self.hidden {
+                return;
+            }
         }
         let started = crate::trace::enabled().then(std::time::Instant::now);
         let mut actions = Vec::new();

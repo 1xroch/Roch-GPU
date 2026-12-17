@@ -91,8 +91,10 @@ jobs:
       # system, or, if the version is a weak one, print a complaint there on every run.
       - name: The binary runs on glibc 2.35
         run: |
+          set -euo pipefail
           newest=$(readelf -V --wide dist/RochGPU | grep -oP 'Name: GLIBC_\K[0-9.]+' | sort -V | tail -1)
           echo "Newest glibc version it asks for: $newest"
+          [ -n "$newest" ]
           [ "$(printf '%s\n' "$newest" 2.35 | sort -V | tail -1)" = 2.35 ]
 
       - uses: actions/upload-artifact@v4

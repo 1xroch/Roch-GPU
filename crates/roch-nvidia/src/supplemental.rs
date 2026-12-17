@@ -77,6 +77,8 @@ pub struct Already<'a> {
     pub memory: Option<nvapi::MemoryInfo>,
     pub clocks: Option<&'a nvapi::ClockFrequencies>,
     pub limit_flags: Option<u32>,
+    pub pcie: Option<nvml::PcieLink>,
+    pub skip_thermal_limit: bool,
 }
 
 /// `NvidiaSupplementalTelemetry.Read`.
@@ -99,7 +101,8 @@ pub fn read(g: GpuHandle, nvml_index: i32, already: Already) -> Vec<Supplemental
             s.add("video-clock", "Video clock (reported)", "MHz", video.frequency_khz as f64 / 1000.0);
         }
     }
-    if let Ok(t) = nvapi::thermal_policies_status(g)
+    if !already.skip_thermal_limit
+        && let Ok(t) = nvapi::thermal_policies_status(g)
         && let Some(first) = t.first()
     {
         s.add("thermal-limit", "GPU thermal limit", "°C", first.target_c() as f64);
@@ -107,7 +110,8 @@ pub fn read(g: GpuHandle, nvml_index: i32, already: Already) -> Vec<Supplemental
     if let Some(flags) = already.limit_flags {
         s.add_limits(flags);
     }
-    s.add_pcie(&nvml::pcie_link(nvml_index));
+    let pcie = already.pcie.unwrap_or_else(|| nvml::pcie_link(nvml_index));
+    s.add_pcie(&pcie);
     s.0
 }
 

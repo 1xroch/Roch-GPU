@@ -1,7 +1,7 @@
 //! The kernel's attribute files: read them, write them, and explain a refused write.
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
 use roch_core::GpuError;
@@ -60,7 +60,10 @@ pub fn read_text(path: &Path) -> Option<String> {
 }
 
 pub fn read_i64(path: &Path) -> Option<i64> {
-    read_text(path)?.parse().ok()
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64];
+    let n = file.read(&mut buf).ok()?;
+    if n < buf.len() { std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok() } else { read_text(path)?.parse().ok() }
 }
 
 /// A hexadecimal attribute such as `vendor`: `0x1002`.
@@ -146,7 +149,9 @@ mod tests {
     fn the_setup_command_can_be_run_from_here() {
         // The test binary is not on sudo's path, so it has to be named in full.
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(setup_command(" --overdrive"), format!("sudo {} setup --overdrive", exe.display()));
+        let path = exe.display().to_string();
+        let expected = if path.contains(' ') { format!("'{path}'") } else { path };
+        assert_eq!(setup_command(" --overdrive"), format!("sudo {expected} setup --overdrive"));
     }
 
     #[test]

@@ -30,6 +30,112 @@ fn is_not_supported_status(e: &NvError) -> bool {
     matches!(e, NvError::Api(s) if *s == NOT_SUPPORTED)
 }
 
+/// Which NVAPI cooler interface this GPU responds to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoolerApiKind {
+    #[default]
+    Unknown,
+    Legacy,
+    Client,
+}
+
+/// Fast telemetry-only fan read: `(current_level %, current_rpm)` (`-1` when tach failed).
+/// On RTX 20+ (`Client`) this makes one NVAPI call (`fan_coolers_status`) instead of four.
+pub fn fan_status(h: GpuHandle, kind: &mut CoolerApiKind) -> NvResult<Vec<(i32, i32)>> {
+    let read_legacy = || -> NvResult<Vec<(i32, i32)>> {
+        let settings = nvapi::cooler_settings(h)?;
+        let mut out = Vec::with_capacity(settings.len());
+        for (i, s) in settings.iter().enumerate() {
+            let mut rpm = -1;
+            if i == 0 {
+                match nvapi::tach_reading(h) {
+                    Ok(v) => rpm = v as i32,
+                    Err(NvError::Api(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            out.push((s.current_level as i32, if i == 0 && rpm >= 0 { rpm } else { -1 }));
+        }
+        Ok(out)
+    };
+    let read_client = || -> NvResult<Vec<(i32, i32)>> {
+        let status = nvapi::fan_coolers_status(h)?;
+        Ok(status.iter().map(|st| (st.current_level as i32, st.current_rpm as i32)).collect())
+    };
+    match *kind {
+        CoolerApiKind::Legacy => read_legacy(),
+        CoolerApiKind::Client => read_client(),
+        CoolerApiKind::Unknown => match read_legacy() {
+            Ok(v) => {
+                *kind = CoolerApiKind::Legacy;
+                Ok(v)
+            }
+            Err(e) if is_not_supported_status(&e) => {
+                let v = read_client()?;
+                *kind = CoolerApiKind::Client;
+                Ok(v)
+            }
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Apply `(cooler_id, policy, level)` updates in one batched `set_fan_coolers_control` call on
+/// RTX 20+ GPUs, or per-cooler `set_cooler_level` on legacy cards.
+pub fn set_coolers_batch(
+    h: GpuHandle,
+    kind: &mut CoolerApiKind,
+    updates: &[(i32, u32, Option<i32>)],
+) -> Result<(), CoolerWriteError> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    if *kind != CoolerApiKind::Client {
+        let mut legacy_ok = true;
+        for &(cooler_id, policy, level) in updates {
+            let lvl = level.unwrap_or(0).max(0) as u32;
+            match nvapi::set_cooler_level(h, cooler_id as u32, policy, lvl) {
+                Ok(()) => {}
+                Err(e) if is_not_supported_status(&e) => {
+                    legacy_ok = false;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if legacy_ok {
+            *kind = CoolerApiKind::Legacy;
+            return Ok(());
+        }
+    }
+    let (entries, unknown) = nvapi::fan_coolers_control(h)?;
+    let mut matched = 0usize;
+    let updated: Vec<FanCoolerControlEntry> = entries
+        .iter()
+        .map(|e| {
+            if let Some(&(_, policy, level)) = updates.iter().find(|&&(id, _, _)| id == e.cooler_id as i32) {
+                matched += 1;
+                let manual = policy == POLICY_MANUAL;
+                let lvl = level.unwrap_or(0).max(0) as u32;
+                FanCoolerControlEntry {
+                    cooler_id: e.cooler_id,
+                    level: if manual && level.is_some() { lvl } else { 0 },
+                    control_mode: if manual { MODE_MANUAL } else { MODE_AUTO },
+                    reserved: [0; 8],
+                }
+            } else {
+                *e
+            }
+        })
+        .collect();
+    if matched == 0 {
+        return Err(CoolerWriteError::InvalidCooler);
+    }
+    nvapi::set_fan_coolers_control(h, &updated, unknown)?;
+    *kind = CoolerApiKind::Client;
+    Ok(())
+}
+
 /// `GPUCoolerInformation.Coolers`.
 ///
 /// The legacy family first (index = position, the first cooler carrying the tach reading), then the

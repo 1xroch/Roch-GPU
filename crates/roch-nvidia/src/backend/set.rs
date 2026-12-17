@@ -47,7 +47,8 @@ impl NvidiaBackend {
         floor: bool,
     ) -> Result<()> {
         let g = self.gpu(gpu)?;
-        let base_uv = private::read_volt_rails(g)
+        let rail_mask = self.rail_mask_for(gpu, g);
+        let base_uv = private::read_volt_rails_with_mask(g, rail_mask)
             .iter()
             .find(|r| r.index == rail_index)
             .map(|r| {
@@ -61,11 +62,27 @@ impl NvidiaBackend {
         if base_uv <= 0 {
             roch_core::bail!("This card does not expose a {name} voltage rail.");
         }
-        let offset_uv = if millivolts <= 0 { 0 } else { millivolts.wrapping_mul(1000).wrapping_sub(base_uv) };
-        let status = if floor {
-            private::write_volt_rail_min_offset(g, rail_index, offset_uv)
+        // For ceilings, 0 restores the factory configured ceiling (not offset 0: MSVDD ships with a
+        // -50 mV offset, so offset 0 would bump it +50 mV above stock).
+        let target_mv = if millivolts <= 0 && !floor {
+            self.caps_cache.get(&gpu).map_or(0, |c| {
+                if rail_index == private::RAIL_NVVDD {
+                    c.voltage_rail_stock_max_mv
+                } else if rail_index == private::RAIL_MSVDD {
+                    c.msvdd_rail_stock_max_mv
+                } else {
+                    0
+                }
+            })
         } else {
-            private::write_volt_rail_max_offset(g, rail_index, offset_uv)
+            millivolts
+        };
+        let offset_uv =
+            if target_mv <= 0 { 0 } else { target_mv.clamp(0, 2_000).saturating_mul(1000).saturating_sub(base_uv) };
+        let status = if floor {
+            private::write_volt_rail_min_offset_with_mask(g, rail_mask, rail_index, offset_uv)
+        } else {
+            private::write_volt_rail_max_offset_with_mask(g, rail_mask, rail_index, offset_uv)
         };
         if status != 0 {
             roch_core::bail!(
@@ -187,7 +204,7 @@ impl NvidiaBackend {
 
         // Clamp to the PCM range the driver itself reported rather than trusting percent × 1000:
         // some cards report a min/max that doesn't land on a round percentage.
-        let mut pcm = percent.wrapping_mul(1000) as u32;
+        let mut pcm = percent.max(0).saturating_mul(1000) as u32;
         if let Ok(info) = nvapi::power_policies_info(g)
             && let Some(i) = info.first()
             && i.min_pcm <= i.max_pcm
@@ -304,15 +321,18 @@ impl NvidiaBackend {
         if fan_index == 0 || fan_index > coolers.len() as i32 {
             roch_core::bail!("This card reports {} fan(s); there is no fan {fan_index}.", coolers.len());
         }
-        for (position, c) in coolers.into_iter().enumerate() {
-            if fan_index >= 0 && position as i32 + 1 != fan_index {
-                continue;
-            }
-            let hi = if c.default_max_level <= 0 { 100 } else { c.default_max_level };
-            let lvl = clamp_i32(percent, c.default_min_level, hi);
-            wrapper::set_cooler_settings(g, c.cooler_id, wrapper::POLICY_MANUAL, Some(lvl))
-                .map_err(|e| cooler_error(e, wrap))?;
-        }
+        let updates: Vec<(i32, u32, Option<i32>)> = coolers
+            .into_iter()
+            .enumerate()
+            .filter(|(position, _)| fan_index < 0 || *position as i32 + 1 == fan_index)
+            .map(|(_, c)| {
+                let hi = if c.default_max_level <= 0 { 100 } else { c.default_max_level };
+                let lvl = clamp_i32(percent, c.default_min_level, hi);
+                (c.cooler_id, wrapper::POLICY_MANUAL, Some(lvl))
+            })
+            .collect();
+        let kind = self.cooler_api.entry(gpu).or_default();
+        wrapper::set_coolers_batch(g, kind, &updates).map_err(|e| cooler_error(e, wrap))?;
         Ok(())
     }
 
@@ -324,10 +344,10 @@ impl NvidiaBackend {
             Err(NvError::Api(_)) => {
                 let wrap = |e: &NvError| format!("Failed to return fans to automatic control: {}.", e.status_text());
                 let coolers = wrapper::coolers(g).map_err(|e| cooler_error(e.into(), wrap))?;
-                for c in coolers {
-                    wrapper::set_cooler_settings(g, c.cooler_id, wrapper::POLICY_NONE, None)
-                        .map_err(|e| cooler_error(e, wrap))?;
-                }
+                let updates: Vec<(i32, u32, Option<i32>)> =
+                    coolers.into_iter().map(|c| (c.cooler_id, wrapper::POLICY_NONE, None)).collect();
+                let kind = self.cooler_api.entry(gpu).or_default();
+                wrapper::set_coolers_batch(g, kind, &updates).map_err(|e| cooler_error(e, wrap))?;
                 Ok(())
             }
             Err(e) => Err(e.into()),
@@ -372,7 +392,8 @@ impl NvidiaBackend {
         }
         // Both cap mechanisms unconditionally: an NVML clock lock outlives the process that set it,
         // so a fresh launch has to be able to clear one it doesn't remember applying.
-        let boost = self.gpu(gpu).and_then(|g| self.try_write_boost_lock(g, 0, 0));
+        let recipe = self.clock_lock_of(gpu).lock_recipe.unwrap_or(0);
+        let boost = self.gpu(gpu).and_then(|g| self.try_write_boost_lock(g, 0, recipe));
         attempt(boost);
         let nvml_err = nvml::reset_graphics_clocks(self.nvml_index_for(gpu));
         // A memory clock lock outlives the process too. Not reported: a card that cannot lock its
@@ -383,6 +404,10 @@ impl NvidiaBackend {
         let lock = self.clock_lock(gpu);
         lock.nvml_cap_mhz = 0;
         lock.nvml_cap_voltage_mv = 0;
+        if nvml_err.is_none() {
+            (lock.min_mhz, lock.max_mhz) = (0, 0);
+            lock.epoch = nvml::session_epoch();
+        }
         self.voltage_lock_mechanism = "none".into();
         // NVML is optional: only complain if it is actually there and still refused.
         if let Some(e) = nvml_err

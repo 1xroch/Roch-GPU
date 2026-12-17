@@ -31,6 +31,18 @@ pub enum ButtonKind {
 
 /// A flat button of the given size. `bold` picks the bold face.
 pub fn button(ui: &mut Ui, text: &str, kind: ButtonKind, size: Vec2, enabled: bool, bold: bool) -> Response {
+    button_impl(ui, text, None, kind, size, enabled, bold)
+}
+
+fn button_impl(
+    ui: &mut Ui,
+    text: &str,
+    galley: Option<std::sync::Arc<egui::Galley>>,
+    kind: ButtonKind,
+    size: Vec2,
+    enabled: bool,
+    bold: bool,
+) -> Response {
     let size = vec2(size.x, theme::pitch(size.y));
     let p = pal(ui.ctx());
     let sense = if enabled { Sense::click() } else { Sense::hover() };
@@ -83,8 +95,12 @@ pub fn button(ui: &mut Ui, text: &str, kind: ButtonKind, size: Vec2, enabled: bo
     }
     let painter = ui.painter();
     painter.rect(rect, theme::radius(radius), fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
-    let font = if bold { theme::bold(BODY) } else { theme::regular(BODY) };
-    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
+    if let Some(galley) = galley {
+        painter.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, fg);
+    } else {
+        let font = if bold { theme::bold(BODY) } else { theme::regular(BODY) };
+        painter.text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
+    }
     if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
 }
 
@@ -152,7 +168,7 @@ pub fn nudge_button(ui: &mut Ui, glyph: &str, enabled: bool) -> bool {
             _ => {}
         }
         ui.ctx().request_repaint_after(Duration::from_millis(30));
-    } else {
+    } else if ui.data(|d| d.get_temp::<(f64, f64)>(id).is_some()) {
         ui.data_mut(|d| d.remove::<(f64, f64)>(id));
     }
     let (fill, fg, stroke) = if down {
@@ -294,7 +310,7 @@ pub fn range_slider(ui: &mut Ui, vm: &mut MainViewModel, lo: Field, hi: Field, w
             }
         }
     }
-    if !resp.is_pointer_button_down_on() {
+    if !resp.is_pointer_button_down_on() && ui.data(|d| d.get_temp::<bool>(drag_id).is_some()) {
         ui.data_mut(|d| d.remove::<bool>(drag_id));
     }
     let alpha = if enabled { 1.0 } else { 0.35 };
@@ -324,14 +340,17 @@ pub fn range_slider(ui: &mut Ui, vm: &mut MainViewModel, lo: Field, hi: Field, w
 
 /// A typed value box bound to one field (`ValueBox` + `ValueBoxBehavior`). Shows the view
 /// model's text while unfocused; on focus the whole number is selected; Enter or leaving the box
-/// commits, and the box then shows what the view model accepted.
+/// commits, Escape cancels, and the box then shows what the view model accepted.
 pub fn value_box(ui: &mut Ui, vm: &mut MainViewModel, f: Field, size: Vec2, enabled: bool) -> Response {
     let p = pal(ui.ctx());
     let id = ui.scope_id().with(("value_box", f as u8));
     let buffer_id = id.with("buffer");
-    let focused = ui.memory(|m| m.has_focus(id));
-    let mut text: String =
-        if focused { ui.data(|d| d.get_temp(buffer_id)).unwrap_or_else(|| vm.input_text(f)) } else { vm.input_text(f) };
+    let keep_buffer = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
+    let mut text: String = if keep_buffer {
+        ui.data(|d| d.get_temp(buffer_id)).unwrap_or_else(|| vm.input_text(f))
+    } else {
+        vm.input_text(f)
+    };
     let color = if enabled { p.accent } else { p.muted };
     let edit = egui::TextEdit::singleline(&mut text)
         .id(id)
@@ -342,14 +361,21 @@ pub fn value_box(ui: &mut Ui, vm: &mut MainViewModel, f: Field, size: Vec2, enab
         .background_color(p.panel_alt)
         .desired_width(size.x - 8.0);
     let resp = ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, edit)).inner;
-    // A single-line TextEdit gives up focus on Enter; the WPF box kept it and re-selected the
-    // accepted value, so take focus straight back.
-    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && (resp.has_focus() || resp.lost_focus());
-    if resp.gained_focus() || resp.clicked() {
+    let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    if resp.gained_focus() {
         text = vm.input_text(f);
         select_all(ui, id, &text);
+        ui.data_mut(|d| d.insert_temp(buffer_id, text));
+        return resp;
     }
-    if enter {
+    if escape && (resp.has_focus() || resp.lost_focus()) {
+        ui.data_mut(|d| d.remove::<String>(buffer_id));
+        ui.memory_mut(|m| m.surrender_focus(id));
+        return resp;
+    }
+    // A single-line TextEdit gives up focus on Enter; the WPF box kept it and re-selected the
+    // accepted value, so take focus straight back.
+    if enter && (resp.has_focus() || resp.lost_focus()) {
         vm.commit_input(f, &text);
         text = vm.input_text(f);
         ui.memory_mut(|m| m.request_focus(id));
@@ -490,6 +516,21 @@ pub fn radio(ui: &mut Ui, checked: bool, text: &str, enabled: bool) -> Response 
 
 /// A button sized to its text with WPF's default `Padding` (12,6 unless given).
 pub fn text_button(ui: &mut Ui, text: &str, kind: ButtonKind, pad: Vec2, enabled: bool) -> Response {
-    let w = ui.painter().layout_no_wrap(text.to_owned(), theme::regular(BODY), Color32::WHITE).size().x;
-    button(ui, text, kind, vec2((w + 2.0 * pad.x + 2.0).round(), (15.0 + 2.0 * pad.y + 2.0).round()), enabled, false)
+    text_button_sized(ui, text, kind, pad.x, (15.0 + 2.0 * pad.y + 2.0).round(), enabled, false)
+}
+
+/// A button sized horizontally to its text with a fixed height, painting the measured galley once.
+pub fn text_button_sized(
+    ui: &mut Ui,
+    text: &str,
+    kind: ButtonKind,
+    pad_x: f32,
+    height: f32,
+    enabled: bool,
+    bold: bool,
+) -> Response {
+    let font = if bold { theme::bold(BODY) } else { theme::regular(BODY) };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    let w = (galley.size().x + 2.0 * pad_x + 2.0).round();
+    button_impl(ui, text, Some(galley), kind, vec2(w, height), enabled, bold)
 }

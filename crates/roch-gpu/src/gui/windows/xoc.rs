@@ -144,40 +144,46 @@ fn range_lever(
     busy: bool,
 ) {
     ui.add_space(2.0);
-    let armed = vm.is_armed(lever);
+    let editable = vm.is_armed(lever) && !busy;
     ui.horizontal(|ui| {
         row_label(ui, title);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let unit = vm.field_unit(hi);
             if !unit.is_empty() {
-                let color = if armed { pal(ui.ctx()).text } else { pal(ui.ctx()).muted };
+                let color = if editable { pal(ui.ctx()).text } else { pal(ui.ctx()).muted };
                 ui.label(RichText::new(unit).font(theme::regular(BODY)).color(color));
                 ui.add_space(5.0);
             }
-            widgets::value_box(ui, vm, hi, vec2(46.0, 20.0), armed).on_hover_text(vm.range_text(hi));
-            widgets::value_box(ui, vm, lo, vec2(46.0, 20.0), armed).on_hover_text(vm.range_text(lo));
+            widgets::value_box(ui, vm, hi, vec2(46.0, 20.0), editable).on_hover_ui(|ui| {
+                ui.label(vm.range_text(hi));
+            });
+            widgets::value_box(ui, vm, lo, vec2(46.0, 20.0), editable).on_hover_ui(|ui| {
+                ui.label(vm.range_text(lo));
+            });
         });
     });
     ui.add_space(2.0);
     let w = ui.available_width();
-    widgets::range_slider(ui, vm, lo, hi, w, armed);
+    widgets::range_slider(ui, vm, lo, hi, w, editable);
     gate(ui, vm, lever, tip, busy);
     ui.add_space(6.0);
 }
 
 fn ocp_lever(ui: &mut Ui, vm: &mut MainViewModel, title: &str, f: Field, lever: XocLever, busy: bool) {
     ui.add_space(2.0);
-    let armed = vm.is_armed(lever);
+    let editable = vm.is_armed(lever) && !busy;
     ui.horizontal(|ui| {
         row_label(ui, title);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            widgets::value_box(ui, vm, f, vec2(60.0, 20.0), armed).on_hover_text(vm.range_text(f));
+            widgets::value_box(ui, vm, f, vec2(60.0, 20.0), editable).on_hover_ui(|ui| {
+                ui.label(vm.range_text(f));
+            });
         });
     });
     ui.add_space(1.0);
     let w = ui.available_width();
-    widgets::nudged_slider(ui, vm, f, w, armed, true);
+    widgets::nudged_slider(ui, vm, f, w, editable, true);
     gate(ui, vm, lever, "Write this current limit to the card now, or put it back", busy);
     ui.add_space(6.0);
 }

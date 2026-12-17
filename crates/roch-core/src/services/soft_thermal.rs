@@ -108,6 +108,8 @@ pub enum Confirmed {
 pub struct SoftThermalController {
     /// The ceiling being held; `None` while the clock is free.
     ceiling: Option<i32>,
+    /// The ceiling before the pending [`ThermalAction::Cap`] was issued, restored if the write fails.
+    prev_ceiling: Option<i32>,
     /// The window last written while holding; `None` = the card may not carry it (never written,
     /// written by someone else since, or a driver reset).
     written: Option<(i32, i32)>,
@@ -137,6 +139,7 @@ impl SoftThermalController {
     pub fn new() -> Self {
         Self {
             ceiling: None,
+            prev_ceiling: None,
             written: None,
             pending: ThermalAction::None,
             top_at_pending: 0,
@@ -188,6 +191,14 @@ impl SoftThermalController {
     /// The card may no longer carry the written window (an apply rewrote the clock range, a driver
     /// reset cleared it): keep the ceiling, write it again on the next step.
     pub fn forget_written(&mut self) {
+        self.written = None;
+    }
+
+    /// Clear the held ceiling after the caller restored the clock (for instance after giving up on
+    /// repeated errors), keeping `stopped` intact until Reset or the next Apply.
+    pub fn clear_ceiling(&mut self) {
+        self.ceiling = None;
+        self.prev_ceiling = None;
         self.written = None;
     }
 
@@ -243,11 +254,13 @@ impl SoftThermalController {
                 }
             }
         };
+        let prev_ceiling = self.ceiling;
         self.ceiling = Some(next);
         let range = (b.min_mhz.min(next), next);
         if self.written == Some(range) && self.since_write < REASSERT_TICKS {
             return ThermalAction::None;
         }
+        self.prev_ceiling = prev_ceiling;
         self.pending = ThermalAction::Cap { min_mhz: range.0, max_mhz: range.1 };
         self.pending
     }
@@ -264,10 +277,15 @@ impl SoftThermalController {
             return Confirmed::Ok;
         }
         self.written = None;
-        // A release that did not land leaves the cap on the card: keep holding at the top, so the
-        // next cool step tries the release again.
-        if matches!(action, ThermalAction::Release { .. }) {
-            self.ceiling = Some(self.top_at_pending);
+        match action {
+            // A cap that did not land did not move the card: restore the previous ceiling so a
+            // failed initial cap never claims to be holding and a failed step down keeps the last
+            // confirmed ceiling.
+            ThermalAction::Cap { .. } => self.ceiling = self.prev_ceiling,
+            // A release that did not land leaves the cap on the card: keep holding at the top, so
+            // the next cool step tries the release again.
+            ThermalAction::Release { .. } => self.ceiling = Some(self.top_at_pending),
+            ThermalAction::None => {}
         }
         self.failures += 1;
         if self.failures >= MAX_FAILURES {
@@ -511,5 +529,26 @@ mod tests {
         assert!(matches!(c.step(80, 70.0, 0.0, &b), ThermalAction::Release { .. }));
         assert_eq!(c.confirm(true), Confirmed::Ok);
         assert!(!c.is_holding());
+    }
+
+    #[test]
+    fn failed_cap_restores_previous_ceiling() {
+        let mut c = SoftThermalController::new();
+        let b = card();
+        // A failed initial cap must not report holding or later try to release what never landed.
+        assert_eq!(c.step(80, 81.0, 2415.0, &b), cap(2400));
+        assert_eq!(c.confirm(false), Confirmed::BackingOff);
+        assert!(!c.is_holding());
+        assert_eq!(c.ceiling_mhz(), None);
+        for _ in 0..BACKOFF_TICKS {
+            assert_eq!(c.step(80, 65.0, 0.0, &b), ThermalAction::None);
+        }
+        assert_eq!(c.step(80, 65.0, 0.0, &b), ThermalAction::None, "cool after failed initial cap: no release");
+
+        // A failed step down from an established hold keeps the confirmed ceiling.
+        assert_eq!(tick(&mut c, 80, 81.0, 2415.0, &b), cap(2400));
+        assert_eq!(c.step(80, 82.0, 0.0, &b), cap(2370));
+        assert_eq!(c.confirm(false), Confirmed::BackingOff);
+        assert_eq!(c.ceiling_mhz(), Some(2400));
     }
 }
