@@ -472,6 +472,9 @@ pub struct GpuTelemetry {
     pub perf_state: String,
     /// Power / Thermal / Voltage / None.
     pub limit_reason: String,
+    /// Only the main window's few readings were taken (`read_compact_telemetry`): every other field
+    /// is a default, not a measurement, so it must not reach statistics or a sensor list.
+    pub partial: bool,
 }
 
 impl Default for GpuTelemetry {
@@ -505,6 +508,7 @@ impl Default for GpuTelemetry {
             fan_rpms: Vec::new(),
             perf_state: String::new(),
             limit_reason: String::new(),
+            partial: false,
         }
     }
 }

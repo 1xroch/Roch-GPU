@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 
 use roch_core::native::{self, Library};
 
@@ -57,6 +58,40 @@ unsafe fn slot<F: Copy>(obj: *mut c_void, index: usize) -> F {
         let f = *vtable.add(index);
         std::mem::transmute_copy::<*const c_void, F>(&f)
     }
+}
+
+/// How many methods the vtable behind `obj` has, counting at most `limit`.
+///
+/// AMD has lengthened published interfaces without renaming them: the intake temperature joined
+/// IADLXGPUMetricsSupport after ADLX 1.0.4, whose table (the RX 7900 launch driver, 22.40) stops
+/// at slot 22. Calling slot 24 there jumped into the next object's data and took the process down.
+/// A method points at executable code; what follows a table is its neighbour's type information,
+/// which does not.
+///
+/// # Safety
+/// `obj` must be a live ADLX interface pointer.
+#[cfg(windows)]
+unsafe fn method_count(obj: *mut c_void, limit: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+        VirtualQuery,
+    };
+    const EXECUTABLE: u32 = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    unsafe {
+        let vtable = *(obj as *const *const *const c_void);
+        (0..limit)
+            .take_while(|&index| {
+                let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                let size = size_of::<MEMORY_BASIC_INFORMATION>();
+                VirtualQuery(*vtable.add(index), &mut region, size) == size && region.Protect & EXECUTABLE != 0
+            })
+            .count()
+    }
+}
+
+#[cfg(not(windows))]
+unsafe fn method_count(_obj: *mut c_void, limit: usize) -> usize {
+    limit
 }
 
 /// Release a refcounted interface (slot 1). Null is a no-op.
@@ -133,6 +168,9 @@ const fn m(
     Metric { key, label, unit, value_slot, support_slot, integer, revision }
 }
 
+/// How old a sample taken only for slow metrics may get.
+const SLOW_REFRESH: Duration = Duration::from_secs(10);
+
 /// Owns the ADLX runtime once initialised against the backend's ADL context.
 pub struct AdlxTelemetry {
     lib: Option<Library>,
@@ -141,6 +179,8 @@ pub struct AdlxTelemetry {
     mapping: *mut c_void,
     performance: *mut c_void,
     adapters: HashMap<i32, Option<CachedAdapter>>,
+    /// The last sample of an adapter that only needed [`Self::SLOW`] metrics, and when.
+    slow: HashMap<i32, (Instant, u32, HashMap<&'static str, f64>)>,
     attempted: bool,
     owns_runtime: bool,
     disposed: bool,
@@ -159,6 +199,11 @@ impl Default for AdlxTelemetry {
 }
 
 impl AdlxTelemetry {
+    /// "vram" in a mask over [`Self::METRICS`].
+    pub const VRAM: u32 = 1 << 8;
+    /// "intake" and "shared": slow to change, and nothing else reports them.
+    const SLOW: u32 = 1 << 10 | 1 << 12;
+
     /// Slots and types follow AMD's IPerformanceMonitoring[2,3].h C vtables.
     pub const METRICS: [Metric; 14] = [
         m("usage", "GPU utilization", "%", 4, 3, false, 0),
@@ -185,6 +230,7 @@ impl AdlxTelemetry {
             mapping: null_mut(),
             performance: null_mut(),
             adapters: HashMap::new(),
+            slow: HashMap::new(),
             attempted: false,
             owns_runtime: false,
             disposed: false,
@@ -273,9 +319,10 @@ impl AdlxTelemetry {
                         acquired.push(si);
                     }
                 }
+                let methods = support_ifaces.map(|si| if si.is_null() { 0 } else { method_count(si, 40) });
                 for (idx, d) in Self::METRICS.iter().enumerate() {
                     let si = support_ifaces[d.revision as usize];
-                    if si.is_null() {
+                    if si.is_null() || d.support_slot >= methods[d.revision as usize] {
                         continue;
                     }
                     let mut enabled = 0u8;
@@ -328,6 +375,16 @@ impl AdlxTelemetry {
         if active_mask == 0 {
             self.status = "ADLX: 0 additional metrics needed".into();
             return readings;
+        }
+        // A sample costs the same whatever is taken from it, so what barely moves waits for
+        // SLOW_REFRESH unless something else is being read anyway.
+        let slow_only = active_mask & !Self::SLOW == 0;
+        if slow_only
+            && let Some((taken, mask, last)) = self.slow.get(&adapter)
+            && *mask == active_mask
+            && taken.elapsed() < SLOW_REFRESH
+        {
+            return last.clone();
         }
 
         let mut metrics = null_mut();
@@ -387,6 +444,10 @@ impl AdlxTelemetry {
             release(ptr);
         }
         release(metrics);
+        // A sample that failed is asked for again next time.
+        if slow_only && !readings.is_empty() {
+            self.slow.insert(adapter, (Instant::now(), active_mask, readings.clone()));
+        }
         readings
     }
 
@@ -434,6 +495,29 @@ mod tests {
     fn success_codes() {
         assert!(ok(0) && ok(1) && ok(2));
         assert!(!ok(-1) && !ok(3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_method_table_ends_at_its_first_entry_that_is_not_code() {
+        static DATA: u64 = 0;
+        let code = success_codes as fn() as *const c_void;
+        let table = [code, code, code, (&raw const DATA).cast::<c_void>(), code];
+        let object = table.as_ptr();
+        // SAFETY: laid out as an interface pointer: a pointer to a pointer to the table.
+        let count = |limit| unsafe { method_count((&raw const object).cast_mut().cast::<c_void>(), limit) };
+        assert_eq!(count(5), 3);
+        assert_eq!(count(2), 2);
+    }
+
+    #[test]
+    fn the_vram_and_slow_masks_name_the_right_metrics() {
+        let named = |mask: u32| -> Vec<&str> {
+            let metrics = AdlxTelemetry::METRICS.iter().enumerate();
+            metrics.filter(|(i, _)| mask & (1 << i) != 0).map(|(_, m)| m.key).collect()
+        };
+        assert_eq!(named(AdlxTelemetry::VRAM), ["vram"]);
+        assert_eq!(named(AdlxTelemetry::SLOW), ["intake", "shared"]);
     }
 
     #[test]

@@ -285,6 +285,15 @@ impl AmdBackend {
         Ok(self.context)
     }
 
+    /// Dedicated video memory in use, where this driver has the call.
+    fn vram_used_mb(&self, context: *mut c_void, adapter: i32) -> Option<f64> {
+        let read = self.api.as_ref()?.adapter_dedicated_vram_usage_get?;
+        let mut megabytes = 0i32;
+        // SAFETY: the context is live and the call writes one int.
+        let answered = unsafe { read(context, adapter, &mut megabytes) } == ADL_OK;
+        (answered && megabytes > 0).then_some(f64::from(megabytes))
+    }
+
     fn adapter(&self, gpu: usize) -> Result<i32> {
         self.adapter_index.get(gpu).copied().ok_or_else(|| missing_adapter(gpu))
     }
@@ -866,7 +875,13 @@ impl GpuBackend for AmdBackend {
         // empty rather than borrowing a neighbouring model's unit counts.
         let navi48 = device_id == 0x7550 && revision == 0xC0;
         let navi31 = device_id == 0x744C;
+        // Navi 31's cuts share a device and revision and are told apart by their memory: only the
+        // RX 7900 XT has 20 GB.
+        let rx7900xt = navi31 && (19_000..=20_480).contains(&device.vram_megabytes);
         let pick = |s: &str| if navi48 { s.to_string() } else { String::new() };
+        let unit = |on_navi48: &str, on_7900xt: &str| {
+            if rx7900xt { on_7900xt.to_string() } else { pick(on_navi48) }
+        };
         let pci_id = if device_id > 0 { 0x1002u32 | ((device_id as u32) << 16) } else { 0 };
         let subsys = if board_vendor > 0 { (board_vendor as u32) | ((subsys_device as u32) << 16) } else { 0 };
         GpuGraphicsInfo {
@@ -880,8 +895,8 @@ impl GpuBackend for AmdBackend {
             },
             revision: if revision >= 0 { format!("{revision:02X}") } else { String::new() },
             device_id: GpuIdentity::device_id_text(pci_id, subsys),
-            cores: pick("4096"),
-            rops_tmus: pick("128 / 256"),
+            cores: unit("4096", "5376"),
+            rops_tmus: unit("128 / 256", "192 / 336"),
             technology: if navi48 {
                 "4 nm".into()
             } else if navi31 {
@@ -891,7 +906,7 @@ impl GpuBackend for AmdBackend {
             },
             memory_type: if !memory_type.is_empty() { memory_type } else { pick("GDDR6") },
             memory_vendor,
-            bus_width: pick("256 bits"),
+            bus_width: unit("256 bits", "320 bits"),
             bus_interface: crate::pcie::bus_interface_text(
                 maximum_generation,
                 maximum_width,
@@ -1037,9 +1052,17 @@ impl GpuBackend for AmdBackend {
         }
         let device_id = self.device_ids.get(gpu).copied().unwrap_or(0);
         AmdTelemetryMapper::normalize_bus_speed(&mut pm, device_id);
-        // Only ask ADLX for metrics that PMLog did not already provide (plus VRAM/shared memory).
-        let needed = AmdTelemetryMapper::adlx_needed_mask(&pm);
-        let adlx = self.adlx.read_needed(context, adapter, needed);
+        AmdTelemetryMapper::discard_false_throttling(&mut pm, device_id);
+        // Only ask ADLX for metrics that PMLog did not already provide (plus shared memory). It
+        // builds its whole set for any one of them: 130 ms in the driver on an RX 7900 XT, against
+        // 1.4 ms for everything PMLog has. VRAM in use has a call of its own.
+        let mut needed = AmdTelemetryMapper::adlx_needed_mask(&pm);
+        let vram = self.vram_used_mb(context, adapter);
+        if vram.is_some() {
+            needed &= !AdlxTelemetry::VRAM;
+        }
+        let mut adlx = self.adlx.read_needed(context, adapter, needed);
+        adlx.extend(vram.map(|megabytes| ("vram", megabytes)));
         let mut t = AmdTelemetryMapper::map(&pm, &adlx);
         t.limit_reason = match pm.get(&pm_log::THROTTLER_STATUS) {
             Some(&flags) => throttle_text(flags),

@@ -182,6 +182,15 @@ fn own_window(title: &str) -> windows_sys::Win32::Foundation::HWND {
     search.found
 }
 
+/// Whether our window of this title is shown and not minimised.
+#[cfg(windows)]
+pub fn window_on_screen(title: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let window = own_window(title);
+    // SAFETY: a window of this thread, checked for null; both calls only read its state.
+    !window.is_null() && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 }
+}
+
 #[cfg(windows)]
 pub fn system_dark() -> bool {
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)

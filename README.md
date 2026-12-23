@@ -1,6 +1,6 @@
 <img src="assets/logo.svg" alt="Roch GPU" width="560">
 
-# Roch GPU 1.1.7
+# Roch GPU 1.1.8
 
 A native Rust tuning and monitoring tool for NVIDIA, AMD and Intel Arc GPUs on Windows, and AMD GPUs on Linux.
 
@@ -14,6 +14,14 @@ On Windows, run `RochGPU.exe` and allow administrator access when prompted. On L
 - Custom themes, colours, fonts and layouts through the Settings gear.
 - One executable. No .NET or HWiNFO required.
 - The same window and command line on Linux, on Wayland or X11.
+
+## What's new in 1.1.8
+
+- **Lighter Telemetry on Radeon cards:** video memory comes from a faster driver call. On an RX 7900 XT with AMD's launch driver live readings went from about 3.3 % of one core to 0.3 %.
+- **RX 7900 fixes:** opening Telemetry no longer crashes with AMD's December 2022 driver, a cool card no longer reports thermal throttling, and GPU Info names the RX 7900 XT's unit counts and bus width.
+- **Telemetry opens clean:** sensors the card lacks no longer appear, and minimums no longer start at 0.
+- **Tray fix:** the window keeps updating if something other than the tray brings it back.
+
 
 ## What's new in 1.1.7
 

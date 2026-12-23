@@ -23,6 +23,14 @@ const fn p(id: i32, name: &'static str, unit: &'static str) -> Sensor {
     Sensor { id, name, unit, positive_only: true }
 }
 
+/// "Graphics thermal throttling" in [`AmdTelemetryMapper::ADDITIONAL`].
+const GRAPHICS_THERMAL_THROTTLING: i32 = 52;
+/// PCI device of the RX 7900 series (Navi 31).
+const NAVI_31: i32 = 0x744C;
+/// The hot spot from which an RX 7900's thermal throttling is believed: 20 °C under the 110 °C it
+/// is held to, a limit its driver keeps locked.
+const THERMAL_THROTTLING_FROM_C: f64 = 90.0;
+
 /// Namespace for the AMD telemetry mapping (`AmdTelemetryMapper` in the original).
 pub struct AmdTelemetryMapper;
 
@@ -87,6 +95,19 @@ impl AmdTelemetryMapper {
             && *speed >= 0.0
         {
             *speed += 1.0;
+        }
+    }
+
+    /// Read an RX 7900's thermal throttling as none while its hot spot is well under the limit. An
+    /// RX 7900 XT on driver 26.12.1 reports up to 81 % at idle with its hot spot at 40 °C. Called on
+    /// the raw sample, before [`Self::map`]. Nothing was measured on other cards, so theirs is left.
+    pub fn discard_false_throttling(pm: &mut HashMap<i32, f64>, device_id: i32) {
+        let cool = pm.get(&27).is_some_and(|&hot_spot| hot_spot < THERMAL_THROTTLING_FROM_C);
+        if device_id == NAVI_31
+            && cool
+            && let Some(percent) = pm.get_mut(&GRAPHICS_THERMAL_THROTTLING)
+        {
+            *percent = 0.0;
         }
     }
 
@@ -195,6 +216,21 @@ mod tests {
         let hits: Vec<_> = t.supplemental_sensors.iter().filter(|s| s.key == key).collect();
         assert_eq!(hits.len(), 1, "exactly one {key}");
         hits[0]
+    }
+
+    #[test]
+    fn thermal_throttling_is_not_believed_on_a_cool_rx_7900() {
+        let throttling = |device_id, hot_spot: Option<f64>| {
+            let mut pm = HashMap::from([(52, 81.0), (55, 7.0)]);
+            pm.extend(hot_spot.map(|celsius| (27, celsius)));
+            AmdTelemetryMapper::discard_false_throttling(&mut pm, device_id);
+            assert_eq!(pm[&55], 7.0, "the power figure is left alone");
+            pm[&52]
+        };
+        assert_eq!(throttling(NAVI_31, Some(40.0)), 0.0);
+        assert_eq!(throttling(NAVI_31, Some(105.0)), 81.0);
+        assert_eq!(throttling(NAVI_31, None), 81.0, "nothing to judge it by");
+        assert_eq!(throttling(0x7550, Some(40.0)), 81.0, "not measured on another card");
     }
 
     fn pm_sample() -> HashMap<i32, f64> {

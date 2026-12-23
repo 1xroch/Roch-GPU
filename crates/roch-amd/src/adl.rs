@@ -104,6 +104,8 @@ type Od8SettingSet = unsafe extern "C" fn(
     set_setting: *mut c_void,
     current_setting: *mut c_void,
 ) -> i32;
+/// `ADL2_Adapter_DedicatedVRAMUsage_Get`: megabytes in use.
+pub type AdapterInt = unsafe extern "C" fn(*mut c_void, i32, *mut i32) -> i32;
 type QueryPmLogDataGet = unsafe extern "C" fn(context: *mut c_void, adapter: i32, data_output: *mut c_void) -> i32;
 type ContextBuffer = unsafe extern "C" fn(context: *mut c_void, buffer: *mut c_void) -> i32;
 type AdapterBuffer = unsafe extern "C" fn(context: *mut c_void, adapter: i32, buffer: *mut c_void) -> i32;
@@ -133,6 +135,7 @@ pub struct AdlApi {
     pub od8_current_setting_x2_get: Option<Od8CurrentSettingX2Get>,
     pub od8_setting_set: Option<Od8SettingSet>,
     pub new_query_pm_log_data_get: Option<QueryPmLogDataGet>,
+    pub adapter_dedicated_vram_usage_get: Option<AdapterInt>,
     /// Streaming PMLog. An adapter with no display attached answers
     /// `ADL2_New_QueryPMLogData_Get` with nothing while still streaming every sensor it supports,
     /// so these five are the only way to read such a card. Optional like the rest: a driver
@@ -172,6 +175,7 @@ impl AdlApi {
                 od8_current_setting_x2_get: native::optional_symbol(&lib, "ADL2_Overdrive8_Current_SettingX2_Get"),
                 od8_setting_set: native::optional_symbol(&lib, "ADL2_Overdrive8_Setting_Set"),
                 new_query_pm_log_data_get: native::optional_symbol(&lib, "ADL2_New_QueryPMLogData_Get"),
+                adapter_dedicated_vram_usage_get: native::optional_symbol(&lib, "ADL2_Adapter_DedicatedVRAMUsage_Get"),
                 adapter_pm_log_support_get: native::optional_symbol(&lib, "ADL2_Adapter_PMLog_Support_Get"),
                 adapter_pm_log_start: native::optional_symbol(&lib, "ADL2_Adapter_PMLog_Start"),
                 adapter_pm_log_stop: native::optional_symbol(&lib, "ADL2_Adapter_PMLog_Stop"),

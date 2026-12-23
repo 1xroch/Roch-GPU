@@ -675,6 +675,21 @@ fn fan_writes_share_one_routine() {
     assert!(!st(&svc).fan_manual, "auto releases the fans");
 }
 
+/// The main window's quick sample says so, so Telemetry never counts its unread fields as readings
+/// of 0. On an RX 7900 XT they were the minimum of every sensor, and gave it a memory temperature.
+#[test]
+fn only_a_quick_sample_is_marked_partial() {
+    use roch_core::services::PollMode;
+    for (mode, partial) in [(PollMode::Compact, true), (PollMode::Full, false)] {
+        let svc = new_svc();
+        svc.set_poll_mode(mode);
+        svc.start_polling(20).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        svc.stop_polling().unwrap();
+        assert_eq!(svc.latest().expect("a sample").partial, partial, "{mode:?}");
+    }
+}
+
 /// "BackgroundMode: what the poll costs when nothing is on screen"
 #[test]
 fn background_mode_costs() {

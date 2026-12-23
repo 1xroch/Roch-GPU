@@ -16,7 +16,7 @@ PowerColor RX 9070 XT, AMD driver 26.3.1, vBIOS 023.008.000.068:
 | Board power | PMLog (ADLX fallback) | 34 W |
 | Fan speed / duty | PMLog (ADLX fallback) | 1016 RPM / 31% |
 | GPU / memory-controller utilization | PMLog | Supported |
-| Dedicated VRAM used — newly working | ADLX | 292 MB |
+| Dedicated VRAM used — newly working | ADL (ADLX fallback) | 292 MB |
 | Shared GPU memory used — new | ADLX revision 2 | 67 MB |
 | PCIe generation / lanes / maximum generation — new | PMLog | 5 / 16 / 5 (raw 4 / 16 / 5, see below) |
 
@@ -99,3 +99,18 @@ summary cards. This is a UI improvement, not a claim of newly working clocks.
 - [AMD ADLX metric interfaces](https://github.com/GPUOpen-LibrariesAndSDKs/ADLX/blob/main/SDK/Include/IPerformanceMonitoring.h)
 - [ADLX metrics revision 2](https://github.com/GPUOpen-LibrariesAndSDKs/ADLX/blob/main/SDK/Include/IPerformanceMonitoring2.h)
 - [ADLX metrics revision 3](https://github.com/GPUOpen-LibrariesAndSDKs/ADLX/blob/main/SDK/Include/IPerformanceMonitoring3.h)
+
+## Old drivers
+
+One ADLX sample costs far more than a PMLog one: about 130 ms and 32–44 ms of CPU on a 7900 XT with driver
+22.40.00.58, against 1.4 ms. So dedicated VRAM comes from `ADL2_Adapter_DedicatedVRAMUsage_Get`, which gives
+the same number, and when only the intake temperature or shared memory is missing the last ADLX sample is kept
+for 10 seconds.
+
+On the RX 7900 series "Graphics thermal throttling" reads 0 while the hot spot is under 90 °C. An RX 7900 XT on driver 26.12.1 reports up to
+81 % at idle with its hot spot at 40 °C, the same false alarm the [Linux backend](linux.md) leaves out.
+
+ADLX's tables grow with each driver. The 22.40.00.58 launch driver of December 2022 ends
+before the intake temperature, and asking it whether that is supported called whatever followed the
+table: opening Telemetry closed the program. Entries past the end of a
+table are now found and left out, checked on an RX 7900 XT with that driver.

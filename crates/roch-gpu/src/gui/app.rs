@@ -105,6 +105,9 @@ pub struct RochApp {
     /// compositor can move it. Only on Linux: there is no tray to start in.
     #[cfg(not(windows))]
     hide_after_frames: u8,
+    /// When the window last went to the tray.
+    #[cfg(windows)]
+    hidden_at: Option<Instant>,
     #[cfg(not(windows))]
     asked_for_frames: bool,
     #[cfg(not(windows))]
@@ -234,6 +237,8 @@ impl RochApp {
             hidden_children: HiddenChildren::default(),
             #[cfg(not(windows))]
             hide_after_frames: 0,
+            #[cfg(windows)]
+            hidden_at: None,
             #[cfg(not(windows))]
             asked_for_frames: false,
             #[cfg(not(windows))]
@@ -286,6 +291,10 @@ impl RochApp {
         self.info_window = None;
         self.settings_window = None;
         self.hidden = true;
+        #[cfg(windows)]
+        {
+            self.hidden_at = Some(Instant::now());
+        }
         self.update_poll_detail();
         #[cfg(windows)]
         {
@@ -968,6 +977,17 @@ impl eframe::App for RochApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Frames stop while the window is in the tray, so one here means something other than the
+        // tray showed it again: a window manager, or a tool that hid every window for a moment. Left
+        // as hidden it would stay on screen with the readings stopped. The wait lets a hide that was
+        // only just asked for take effect.
+        #[cfg(windows)]
+        if self.hidden
+            && self.hidden_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+            && native::window_on_screen("Roch GPU")
+        {
+            self.restore_from_tray(&ctx);
+        }
         // Only `logic` runs for a window out of sight. A frame here means the compositor wants to show
         // it, which is how the app learns of Super+S or anything else that brought it back. It stays on
         // the scratchpad, so the same key can hide it again.

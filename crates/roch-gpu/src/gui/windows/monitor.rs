@@ -123,6 +123,11 @@ impl MonitorWindow {
     }
 
     fn render(&mut self, w: &WinCtx, t: &GpuTelemetry, extra: &BTreeMap<String, f64>) {
+        // The main window's quick sample is what is there as this window opens. Its unread fields
+        // would become rows for sensors the card lacks and a minimum of 0 for those it has.
+        if t.partial {
+            return;
+        }
         // The one-off read of the last sample can land after a fresher one.
         if self.last_stamp.is_some_and(|s| t.timestamp < s) {
             return;

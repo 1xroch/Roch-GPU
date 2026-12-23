@@ -1058,7 +1058,7 @@ impl Inner {
         let (gpu, t) = {
             let mut drv = lock(&self.driver);
             let gpu = self.gpu();
-            let t = Arc::new(drv.backend.read_compact_telemetry(gpu)?);
+            let t = Arc::new(GpuTelemetry { partial: true, ..drv.backend.read_compact_telemetry(gpu)? });
             {
                 let mut st = lock(&self.state);
                 st.latest = Some(Arc::clone(&t));
