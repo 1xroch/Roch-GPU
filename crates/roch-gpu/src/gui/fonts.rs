@@ -189,8 +189,8 @@ pub fn installed_families() -> Vec<Family> {
         .clone()
 }
 
-/// Group `fc-list --format '%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n'` into families. Pure,
-/// so it can be tested. A file can answer to several names; the first is the one to show.
+/// Group `fc-list --format '%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\t%{lang}\n'` into families.
+/// Pure, so it can be tested. A file can answer to several names; the first is the one to show.
 #[cfg(any(not(windows), test))]
 pub fn families_from_fc_list(listing: &str) -> Vec<Family> {
     use std::collections::BTreeMap as Map;
@@ -208,7 +208,9 @@ pub fn families_from_fc_list(listing: &str) -> Vec<Family> {
         }
         let entry = found.entry(family.to_string()).or_default();
         // fontconfig's spacing: 90 is dual width, 100 mono, 110 charcell. Proportional prints nothing.
-        entry.2 |= spacing.parse::<i32>().is_ok_and(|s| s >= 90);
+        // An emoji font is fixed width too, and has no letters to set a table in.
+        let has_letters = fields.next().is_some_and(|languages| languages.split('|').any(|l| l == "en"));
+        entry.2 |= has_letters && spacing.parse::<i32>().is_ok_and(|s| s >= 90);
         if style.is_empty()
             || style.eq_ignore_ascii_case("Regular")
             || style.eq_ignore_ascii_case("Book")
@@ -239,7 +241,7 @@ pub fn installed_families() -> Vec<Family> {
         .get_or_init(|| {
             let listing = std::process::Command::new("fc-list")
                 .env("LC_ALL", "C")
-                .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n"])
+                .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\t%{lang}\n"])
                 .output()
                 .ok()
                 .filter(|out| out.status.success())
@@ -304,9 +306,10 @@ mod tests {
     #[test]
     fn fc_list_lines_become_families() {
         let listing = "Arial\tRegular\t\t/f/arial.ttf\n\
-                       JetBrains Mono\tBold\t100\t/f/jb-bold.ttf\n\
-                       JetBrains Mono\tRegular\t100\t/f/jb.ttf\n\
-                       JetBrains Mono\tItalic\t100\t/f/jb-italic.ttf\n\
+                       JetBrains Mono\tBold\t100\t/f/jb-bold.ttf\taa|en|fr\n\
+                       JetBrains Mono\tRegular\t100\t/f/jb.ttf\taa|en|fr\n\
+                       JetBrains Mono\tItalic\t100\t/f/jb-italic.ttf\taa|en|fr\n\
+                       Noto Color Emoji\tRegular\t100\t/f/emoji.ttf\tund-zsye\n\
                        Hack\tRegular\t\t/f/hack.otf\n\
                        Only Italic\tItalic\t\t/f/oi.ttf\n\
                        Bitmap\tRegular\t\t/f/bitmap.pcf.gz\n\
@@ -314,12 +317,17 @@ mod tests {
                        not a font line\n";
         let families = families_from_fc_list(listing);
         let names: Vec<&str> = families.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, vec!["Hack", "JetBrains Mono", "Arial"], "fixed-pitch first, then by name");
+        assert_eq!(
+            names,
+            vec!["Hack", "JetBrains Mono", "Arial", "Noto Color Emoji"],
+            "fixed-pitch first, then by name"
+        );
         assert!(families[0].monospace, "by name, for a font that does not declare it");
         assert!(families[1].monospace, "by its spacing");
         assert_eq!(families[1].regular, PathBuf::from("/f/jb.ttf"));
         assert_eq!(families[1].bold.as_deref(), Some(Path::new("/f/jb-bold.ttf")));
         assert!(!families[2].monospace && families[2].bold.is_none());
+        assert!(!families[3].monospace, "fixed width, but with no letters");
     }
 
     #[cfg(windows)]

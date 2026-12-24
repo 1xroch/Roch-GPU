@@ -130,6 +130,7 @@ The controls, ranges and units are the same wherever the kernel and Wayland allo
 | Child windows with the main window out of sight | Keep updating | Keep updating, unless a fullscreen window covers the main window: see below |
 | Startup profile | Stays resident in the tray | Applies and exits. The firmware keeps running a hardware fan curve, but a software curve on an older card needs the window open |
 | Window position, opacity | Remembered, adjustable | Up to your compositor |
+| Keeping the windows on top | In Settings | In Settings on X11. Wayland leaves it to your compositor, for example a window rule |
 
 **Minimizing on Hyprland.** Hyprland has no tray and no minimized state, so its scratchpad workspace stands in for them. The minimize button does what going to the tray does on Windows: it closes Telemetry and the other child windows, stops reading the card unless a fan curve needs a temperature, and moves the main window out of sight. To bring it back, run `rochgpu` again, which puts it on the workspace you are on, or press `Super+S` on Omarchy, which opens the scratchpad over it (elsewhere, bind `togglespecialworkspace scratchpad` yourself). Either way, a Telemetry or Fan window that was open reopens. `Super+S` only shows and hides, so whatever is open keeps updating out of sight until you press the minimize button again. `rochgpu --minimized` starts out hidden, and if closing the window would stop a software fan curve, it offers to hide instead, as Windows offers the tray.
 
@@ -141,7 +142,11 @@ The window does not need to stay open for most things: clocks, voltage, the powe
 
 As on Windows, zero RPM has its own control. While it is on, the firmware holds the fan still below its stop temperature whatever fixed speed was asked for, so turn it off in the Fan window for a fan that always spins.
 
-**Memory clock.** It has the same range as on Windows, which starts at the card's stock clock: 2500 to 3000 MHz on an RX 7900 XT. The kernel counts the memory controller's clock, half of that on GDDR6, and would accept far lower values, but Roch GPU does not go there. Capping an RX 7900 XT at 800 MHz on the kernel's scale while it ran a compute job hung the card's power management firmware and froze the machine: `SMU: No response` in the kernel log, then nothing until a hard reset. Lowering it gains nothing anyway, since the card already drops its memory clock when idle. Raising it by 20 MHz on an idle RX 7900 XT was accepted and read back. As on Windows, every Apply sends the memory clock, even when only something else changed. Whether a raised limit gives a faster clock under load, and sending it to a busy card at any value, have not been tried on hardware, so try an Apply on an idle card first.
+The firmware's curve has five points and the Fan window's can have more. Roch GPU keeps the ends and puts the points in between where your curve bends most, so the card follows the curve you drew as closely as five points can. Applying reads the curve back.
+
+**Startup profile.** It is approved for one card, at its place on the bus. If the card is moved to another slot, or another card shifts the numbering, the profile is no longer applied at logon and a desktop notification says so. Tick **Startup** again for that card, or run `rochgpu startup --enable "Slot 1" --gpu N`.
+
+**Memory clock.** It has the same range as on Windows, which starts at the card's stock clock: 2500 to 3000 MHz on an RX 7900 XT. The kernel counts the memory controller's clock, half of that on GDDR6, and would accept far lower values, but Roch GPU does not go there. Capping an RX 7900 XT at 800 MHz on the kernel's scale while it ran a compute job hung the card's power management firmware and froze the machine: `SMU: No response` in the kernel log, then nothing until a hard reset. Lowering it gains nothing anyway, since the card already drops its memory clock when idle. Raising it by 20 MHz on an idle RX 7900 XT was accepted and read back. As on Windows, every Apply sends the memory clock, even when only something else changed. At its stock value that did no harm on a card under full load. Whether a raised limit gives a faster clock, and raising it on a busy card, have not been tried on hardware, so raise it on an idle card first.
 
 **Limit reasons.** The firmware's throttling bits are not taken at face value. An RX 7900 XT raises its hot spot bit at idle, 60 °C under its limit, and its power bit in the burst of activity after boot, at 40 % of its power cap. So a thermal bit counts only within 20 °C of a sensor's critical temperature, and a power bit only at 75 % of the cap or more.
 
@@ -162,6 +167,8 @@ rochgpu setup [--overdrive] [--keep-awake] [--user NAME] | --status | --show | -
 ```
 
 On RDNA 2 and 3, `--core` is the maximum core clock and `--core-min` the minimum, both in MHz. `--mem` is the maximum memory clock in MHz, in the same units as Windows. `--power` is a percentage above or below the card's default. `--uv` is a negative voltage offset in mV. Run `rochgpu info` for your card's ranges.
+
+A command with an option it does not know, or with a value missing, is refused before anything is written. A figure on the wrong scale (`--power 90` where the card takes -10 to +25) is left out with a note, and the rest is applied. `--key=value` works as well as `--key value`, `--help` after any command shows the help, and `rochgpu --version` prints the version.
 
 GPU 0 is the card driving your display, then the rest in PCI order.
 

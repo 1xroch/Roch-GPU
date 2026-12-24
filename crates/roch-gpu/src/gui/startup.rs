@@ -54,6 +54,9 @@ impl Flags {
 pub enum Started {
     /// No window: quit with this code.
     Exit(i32),
+    /// `--exit`: the logon profile has been dealt with. `notice`: what kept it from a card, which nobody
+    /// would see in a log file.
+    Applied { notice: Option<String> },
     /// Open the window (in the tray when `minimized`).
     Window { shared: Shared, minimized: bool },
 }
@@ -132,6 +135,9 @@ pub fn start(
         None => vec![selected],
     };
     let mut notices: Vec<String> = Vec::new();
+    // Cards that never approved the profile, apart from what went wrong, and whether any card took it.
+    let mut unapproved: Vec<String> = Vec::new();
+    let mut applied = false;
     for index in cards {
         if index != service.gpu_index()
             && let Err(e) = service.select_gpu(index)
@@ -156,7 +162,13 @@ pub fn start(
         if outcome.recovered && index == selected {
             apply_profile = None;
         }
-        notices.extend(outcome.notice);
+        applied |= outcome.applied;
+        if outcome.unapproved { &mut unapproved } else { &mut notices }.extend(outcome.notice);
+    }
+    // `startup --enable <profile> --gpu 1` leaves the other card out on purpose, and a notification about
+    // it at every logon would be a nag. The window has always said it, and still does.
+    if !(flags.exit_after && applied) {
+        notices.append(&mut unapproved);
     }
     if !notices.is_empty() {
         minimized = false;
@@ -165,7 +177,7 @@ pub fn start(
 
     if flags.exit_after {
         // A fan curve cannot survive without a resident process; the startup docs say so.
-        return Started::Exit(0);
+        return Started::Applied { notice };
     }
     // A recovery problem matters more; otherwise say what is keeping this card's controls away.
     let gpu = service.gpu_index();
@@ -181,6 +193,10 @@ pub fn start(
 struct CardOutcome {
     /// An interrupted trial was found (or the journal could not be read): nothing was applied.
     recovered: bool,
+    /// The profile is on the card.
+    applied: bool,
+    /// This card never approved the profile, which is all `notice` says.
+    unapproved: bool,
     notice: Option<String>,
 }
 
@@ -195,6 +211,7 @@ fn recover_and_apply(
 ) -> CardOutcome {
     let mut notice = None;
     let mut recovered = false;
+    let mut applied = false;
     match shared.open_recovery() {
         Ok(mut recovery) => {
             if recovery.has_pending() {
@@ -219,7 +236,7 @@ fn recover_and_apply(
         }
     }
     let Some(name) = name.filter(|_| !recovered) else {
-        return CardOutcome { recovered, notice };
+        return CardOutcome { recovered, applied, unapproved: false, notice };
     };
     let confirmed = shared.recovery().as_ref().and_then(|r| r.startup_profile(name));
     let Some(profile) = confirmed else {
@@ -233,15 +250,18 @@ fn recover_and_apply(
         };
         let text = format!("Confirm '{name}' using the Startup checkbox before it can run at logon{label}.{how}");
         log(&text);
-        return CardOutcome { recovered, notice: Some(text) };
+        return CardOutcome { recovered, applied, unapproved: true, notice: Some(text) };
     };
     let mut guard = shared.recovery();
     let Some(recovery) = guard.as_mut() else {
-        return CardOutcome { recovered, notice };
+        return CardOutcome { recovered, applied, unapproved: false, notice };
     };
     match recovery.begin(&profile) {
         Ok(errs) if errs.is_empty() || only_notes(&errs) => match recovery.confirm() {
-            Ok(()) => log(&format!("Confirmed startup profile '{name}' applied{label}.")),
+            Ok(()) => {
+                applied = true;
+                log(&format!("Confirmed startup profile '{name}' applied{label}."));
+            }
             Err(e) => {
                 let text = format!("Startup recovery interrupted{label}: {}", e.message);
                 log(&text);
@@ -265,7 +285,7 @@ fn recover_and_apply(
             notice = Some(text);
         }
     }
-    CardOutcome { recovered, notice }
+    CardOutcome { recovered, applied, unapproved: false, notice }
 }
 
 #[cfg(test)]
@@ -304,11 +324,12 @@ mod tests {
         recovery.approve_startup(name).unwrap();
     }
 
-    fn logon(store: &Arc<ProfileStore>) -> String {
+    /// The logon run's log, and what it has to tell the user.
+    fn logon(store: &Arc<ProfileStore>) -> (String, Option<String>) {
         let flags = Flags::parse(&v(&["--mock", "multi", "--apply-profile", "Slot 1", "--exit"]));
         let started = start(&flags, store.clone(), AppSettings::default(), Arc::new(NoTask), |_| false);
-        assert!(matches!(started, Started::Exit(0)));
-        std::fs::read_to_string(store.root_directory().join("roch-gpu.log")).unwrap()
+        let Started::Applied { notice } = started else { panic!("--exit opens no window") };
+        (std::fs::read_to_string(store.root_directory().join("roch-gpu.log")).unwrap(), notice)
     }
 
     #[test]
@@ -317,18 +338,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = Arc::new(ProfileStore::new(Some(dir.clone())).unwrap());
 
+        // Approved nowhere, as after the cards moved to other slots: the user is told, not just the log.
+        let (_, notice) = logon(&store);
+        let notice = notice.expect("a profile that reached no card is reported");
+        assert!(notice.contains("PCI bus 1, slot 0") && notice.contains("PCI bus 2, slot 0"), "{notice}");
+        let _ = std::fs::remove_file(store.root_directory().join("roch-gpu.log"));
+
         // Approved on the second card only: that card is tuned, the first is told how to join it.
         approve(&store, 1, "Slot 1");
-        let log = logon(&store);
+        let (log, notice) = logon(&store);
         assert_eq!(log.matches("Confirmed startup profile 'Slot 1' applied on").count(), 1, "{log}");
         assert!(log.contains("PCI bus 2, slot 0).") || log.contains("(PCI bus 2, slot 0)"), "{log}");
         assert!(log.contains("before it can run at logon on"), "{log}");
         assert!(log.contains(&format!("{} startup --enable", crate::cli::EXE_NAME)), "{log}");
+        assert_eq!(notice, None, "leaving a card out can be deliberate, so it is no news at every logon");
 
         // Approved on both: both are tuned, and nothing is left to confirm.
         approve(&store, 0, "Slot 1");
         let _ = std::fs::remove_file(store.root_directory().join("roch-gpu.log"));
-        let log = logon(&store);
+        let (log, notice) = logon(&store);
+        assert_eq!(notice, None);
         assert_eq!(log.matches("Confirmed startup profile 'Slot 1' applied on").count(), 2, "{log}");
         assert!(!log.contains("before it can run at logon"), "{log}");
         let _ = std::fs::remove_dir_all(dir);

@@ -32,7 +32,7 @@ impl InfoWindow {
     pub fn show(&mut self, ctx: &Context, w: &mut WinCtx) -> bool {
         let builder = self
             .chrome
-            .builder(Self::TITLE, vec2(620.0, 525.0), w.icon, Placement::RightOfOwner, w.main_rect)
+            .builder(Self::TITLE, vec2(620.0, 525.0), w.icon, Placement::RightOfOwner, w.main)
             .with_min_inner_size(self.chrome.min_size(vec2(420.0, 300.0)))
             .with_taskbar(false);
         ctx.show_viewport_immediate(Self::id(), builder, |ui, _| {

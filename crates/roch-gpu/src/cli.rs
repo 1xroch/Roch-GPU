@@ -40,6 +40,8 @@ pub enum CliError {
     BadNumber,
     /// `ArgumentOutOfRangeException`: no GPU at that `--gpu` index (exit 2).
     BadGpuIndex,
+    /// The options do not fit the command; says what is wrong (exit 2).
+    Usage(String),
     /// `GpuBackendException` (exit 1).
     Gpu(GpuError),
 }
@@ -64,8 +66,13 @@ pub fn run(args: &[String]) -> i32 {
 
 /// Run with an explicit store folder (`None` = %AppData%\Roch GPU) and output streams.
 pub fn run_with(args: &[String], store_root: Option<PathBuf>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    // Anywhere on the line, not only first: `reset --help` asks about the command, and used to run it.
+    if args.is_empty() || args[0] == "help" || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         usage(out);
+        return 0;
+    }
+    if is_version_request(&args[0]) {
+        outln!(out, "Roch GPU {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
     let opts = Opts::parse(&args[1..]);
@@ -79,11 +86,20 @@ pub fn run_with(args: &[String], store_root: Option<PathBuf>, out: &mut dyn Writ
             outln!(err, "No GPU at that --gpu index. Run '{EXE_NAME} info' to list what was found.");
             2
         }
+        Err(CliError::Usage(what)) => {
+            outln!(err, "{what} Nothing was changed. Run '{EXE_NAME} help' for the options.");
+            2
+        }
         Err(CliError::Gpu(e)) => {
             outln!(err, "ERROR: {}", e.message);
             1
         }
     }
+}
+
+/// `version`, however it is spelled.
+pub fn is_version_request(arg: &str) -> bool {
+    matches!(arg, "--version" | "-V" | "version")
 }
 
 fn dispatch(
@@ -93,6 +109,7 @@ fn dispatch(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> CliResult<i32> {
+    check_options(args)?;
     // Before the backend: commands that touch no GPU work even without a supported card.
     #[cfg(target_os = "linux")]
     if args[0].eq_ignore_ascii_case("setup") {
@@ -118,8 +135,9 @@ fn dispatch(
     }
 
     let mock = opts.contains("mock");
-    // int.TryParse semantics: anything unparsable is GPU 0; a negative index is simply out of range.
-    let gpu = opts.get("gpu").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
+    // GPU 0 only when nobody named one: with two cards, a mistyped index must not tune the other card.
+    // A negative index is simply out of range.
+    let gpu = opts.get("gpu").map_or(Ok(0), int)?;
     let gpu = usize::try_from(gpu).unwrap_or(usize::MAX);
 
     let backend = if mock { backends::mock_variant(opts.get("mock")) } else { backends::create_and_initialize()?.0 };
@@ -150,7 +168,7 @@ fn dispatch(
             apply(&svc, opts, out, err)
         }
         "apply-profile" => {
-            let Some(name) = args.get(1) else {
+            let Some(name) = args.get(1).filter(|a| !a.starts_with("--")) else {
                 outln!(err, "profile name required");
                 return Ok(2);
             };
@@ -501,7 +519,7 @@ fn fmt_sensor(value: f64, unit: &str) -> String {
 }
 
 fn monitor(svc: &TuningService, store: &ProfileStore, o: &Opts, out: &mut dyn Write) -> CliResult<i32> {
-    let interval = o.get("interval").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(1000).max(100) as u64;
+    let interval = o.get("interval").map_or(Ok(1000), int)?.max(100) as u64;
     if writeln!(out, "Ctrl+C to stop.").is_err() {
         return Ok(0);
     }
@@ -588,10 +606,31 @@ pub fn build_apply_profile(
         }
     }
     if let Some(v) = o.get("mem") {
-        p.memory_offset_mhz = int(v)?;
+        let mhz = int(v)?;
+        let (lo, hi) = (caps.memory_offset_min_mhz, caps.memory_offset_max_mhz);
+        // The same mix-up as --core: where this is the clock itself, a data rate such as 20000 would be
+        // narrowed to the highest overclock the card takes.
+        if caps.can_set_memory_offset && lo > 0 && !(lo..=hi).contains(&mhz) {
+            notes.push(format!(
+                "{NOTE_PREFIX} on this card --mem is the maximum memory clock, {lo}..{hi} {} — {v} ignored.",
+                caps.memory_clock_unit
+            ));
+        } else {
+            p.memory_offset_mhz = mhz;
+        }
     }
     if let Some(v) = o.get("power") {
-        p.power_limit_percent = int(v)?;
+        let percent = int(v)?;
+        let (lo, hi) = (caps.power_limit_min_percent, caps.power_limit_max_percent);
+        // "--power 90" means a tenth less on NVIDIA. Where the driver counts from its default (AMD), it
+        // would be narrowed to the highest limit the card allows instead.
+        if caps.can_set_power_limit && lo < 0 && !(lo..=hi).contains(&percent) {
+            notes.push(format!(
+                "{NOTE_PREFIX} on this card --power is a change from the default limit, {lo}..{hi} % — {v} ignored."
+            ));
+        } else {
+            p.power_limit_percent = percent;
+        }
     }
     if let Some(tp) = o.get("temp") {
         p.temp_limit_c = int(tp)?;
@@ -756,7 +795,14 @@ fn apply(svc: &TuningService, o: &Opts, out: &mut dyn Write, err: &mut dyn Write
     let caps = svc.capabilities();
     let (p, mut notes) = build_apply_profile(current, &caps, o)?;
     notes.extend(svc.apply(&p));
-    notes.extend(soft_thermal_note(&caps, &svc.applied_profile().unwrap_or(p)));
+    let applied = svc.applied_profile().unwrap_or(p);
+    notes.extend(soft_thermal_note(&caps, &applied));
+    if o.contains("fan") && applied.fan_mode == FanMode::Fixed && caps.can_set_zero_rpm && applied.zero_rpm {
+        notes.push(format!(
+            "{NOTE_PREFIX} zero RPM is on, so the fan stays still while the card is cool, whatever its speed is set \
+             to. Turn it off in the Fan window for a fan that always spins."
+        ));
+    }
     Ok(report(&notes, out, err))
 }
 
@@ -1111,8 +1157,122 @@ pub fn fmt_telemetry(t: &GpuTelemetry) -> String {
 
 // ------------------------------------------------------------------ options
 
-/// `--key value` pairs, keys case-insensitive. A flag with no value maps to "". A later
-/// occurrence wins.
+/// What an option of a command takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    Nothing,
+    Value,
+    /// Either, like `--mock` and `--mock multi`.
+    Optional,
+}
+
+/// The settings `apply` can change.
+const APPLY_LEVERS: &[&str] = &[
+    "core",
+    "core-min",
+    "mem",
+    "power",
+    "temp",
+    "soft-temp",
+    "volt",
+    "uv",
+    "nvvdd",
+    "nvvdd-min",
+    "msvdd",
+    "msvdd-min",
+    "nvvdd-ocp",
+    "msvdd-ocp",
+    "xbar",
+    "sys",
+    "video",
+    "clock-min",
+    "clock-max",
+    "mem-min",
+    "mem-max",
+    "fan",
+];
+
+/// What `verb` makes of an option, or `None` when it has no such option.
+fn option_of(verb: &str, key: &str) -> Option<Takes> {
+    match (verb, key) {
+        ("setup", "status" | "show" | "undo" | "overdrive" | "keep-awake") => Some(Takes::Nothing),
+        ("setup", "user") => Some(Takes::Value),
+        ("setup", _) => None,
+        (_, "mock") => Some(Takes::Optional),
+        // `list-profiles` reads no card, but naming one does no harm.
+        (_, "gpu") => Some(Takes::Value),
+        ("monitor", "interval") => Some(Takes::Value),
+        ("apply", _) if APPLY_LEVERS.contains(&key) => Some(Takes::Value),
+        ("startup", "enable") => Some(Takes::Value),
+        ("startup", "disable" | "status") => Some(Takes::Nothing),
+        ("domains", "slot" | "offset") => Some(Takes::Value),
+        _ => None,
+    }
+}
+
+/// Refuse a line that does not say what it means before anything touches a card. An ignored typo is
+/// not harmless here: `--gpu` without its number tuned the first card, and a misspelt setting was
+/// left out of an apply that still reported success.
+fn check_options(args: &[String]) -> CliResult<()> {
+    let verb = args[0].to_lowercase();
+    let known = [
+        "setup",
+        "list-profiles",
+        "startup",
+        "info",
+        "sensors",
+        "monitor",
+        "apply",
+        "apply-profile",
+        "reset",
+        "domains",
+        "diag",
+    ];
+    if !known.contains(&verb.as_str()) {
+        return Ok(()); // `dispatch` answers it with the usage
+    }
+    let usage = |what: String| Err(CliError::Usage(what));
+    let mut rest = &args[1..];
+    if verb == "apply-profile" && rest.first().is_some_and(|a| !a.starts_with("--")) {
+        rest = &rest[1..];
+    }
+    let mut levers = false;
+    while let Some((option, after)) = rest.split_first() {
+        rest = after;
+        let Some(typed) = option.strip_prefix("--") else {
+            let quote = if verb == "apply-profile" { " Put a profile name with spaces in quotes." } else { "" };
+            return usage(format!("'{option}' does not belong to any option of '{verb}'.{quote}"));
+        };
+        let (key, joined) = match typed.split_once('=') {
+            Some((key, value)) => (key.to_lowercase(), Some(value)),
+            None => (typed.to_lowercase(), None),
+        };
+        let Some(takes) = option_of(&verb, &key) else {
+            return usage(format!("'{verb}' has no option --{key}."));
+        };
+        levers |= verb == "apply" && APPLY_LEVERS.contains(&key.as_str());
+        let value = joined.or_else(|| after.first().map(String::as_str).filter(|v| !v.starts_with("--")));
+        match takes {
+            Takes::Nothing if joined.is_some() => return usage(format!("--{key} takes no value.")),
+            Takes::Nothing => {}
+            Takes::Value if value.is_none_or(|v| v.trim().is_empty()) => {
+                return usage(format!("--{key} needs a value."));
+            }
+            Takes::Value | Takes::Optional => {
+                if joined.is_none() && value.is_some() {
+                    rest = &after[1..];
+                }
+            }
+        }
+    }
+    if verb == "apply" && !levers {
+        return usage("'apply' needs at least one setting, e.g. --fan 60 ('reset' restores the defaults).".into());
+    }
+    Ok(())
+}
+
+/// `--key value` or `--key=value` pairs, keys case-insensitive. A flag with no value maps to "". A
+/// later occurrence wins.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Opts(BTreeMap<String, String>);
 
@@ -1122,6 +1282,11 @@ impl Opts {
         let mut key: Option<String> = None;
         for a in args {
             if let Some(k) = a.strip_prefix("--") {
+                if let Some((k, value)) = k.split_once('=') {
+                    d.insert(k.to_lowercase(), value.to_string());
+                    key = None;
+                    continue;
+                }
                 let k = k.to_lowercase();
                 d.insert(k.clone(), String::new());
                 key = Some(k);
@@ -1158,6 +1323,7 @@ RochGPU.exe — Roch GPU command line / undervolt CLI (needs admin for writes)
   RochGPU.exe list-profiles
   RochGPU.exe reset [--gpu 0]
   RochGPU.exe diag [--gpu 0]             dump everything the driver reports (for bug reports)
+  RochGPU.exe --version
   RochGPU.exe startup --enable <profile> [--gpu 0] | --disable | --status
                                      --enable applies the profile to every card (or the one --gpu names)
                                      as a trial and confirms it to run at logon, as ticking Startup does
@@ -1172,6 +1338,7 @@ fn usage(out: &mut dyn Write) {
         let text = USAGE
             .replace("RochGPU.exe", EXE_NAME)
             .replace("needs admin for writes", "writes need `setup`, once")
+            .replace("[--core +150] [--core-min 500] [--mem +800] [--power 90]", "[--core 2500] [--core-min 500] [--mem 2600] [--power -5]")
             .replace(
                 "--core / --uv on AMD RDNA 3: the maximum core clock (MHz) and maximum voltage (mV), not offsets;",
                 "--core on AMD RDNA 2 and 3: the maximum core clock (MHz), not an offset; --uv: a negative voltage offset (mV);",
@@ -1253,6 +1420,104 @@ mod tests {
         let o = Opts::parse(&args("stray --power 90 extra --power 95"));
         assert_eq!(o.get("power"), Some("95"));
         assert_eq!(o.0.len(), 1);
+    }
+
+    /// Where power is a change from the default and memory is the clock itself (AMD), NVIDIA-style
+    /// figures are refused. They used to be narrowed to the card's highest power limit and clock.
+    #[test]
+    fn figures_from_another_scale_are_refused_not_narrowed() {
+        let amd = GpuCapabilities {
+            can_set_power_limit: true,
+            power_limit_min_percent: -10,
+            power_limit_max_percent: 25,
+            can_set_memory_offset: true,
+            memory_offset_min_mhz: 2500,
+            memory_offset_max_mhz: 3000,
+            ..Default::default()
+        };
+        let current = TuningProfile { power_limit_percent: -5, memory_offset_mhz: 2500, ..Default::default() };
+        let apply = |line: &str| build_apply_profile(current.clone(), &amd, &Opts::parse(&args(line))).unwrap();
+        let (p, notes) = apply("--power 90 --mem 20000");
+        assert_eq!((p.power_limit_percent, p.memory_offset_mhz), (-5, 2500));
+        assert_eq!(
+            notes,
+            vec![
+                "Note: on this card --mem is the maximum memory clock, 2500..3000 MHz — 20000 ignored.",
+                "Note: on this card --power is a change from the default limit, -10..25 % — 90 ignored.",
+            ]
+        );
+        let (p, notes) = apply("--power -10 --mem 2600");
+        assert_eq!((p.power_limit_percent, p.memory_offset_mhz, notes.len()), (-10, 2600, 0));
+        // A percentage of the default and an offset are left to the service, which narrows and says so.
+        let nvidia = GpuCapabilities {
+            can_set_power_limit: true,
+            power_limit_min_percent: 45,
+            power_limit_max_percent: 110,
+            can_set_memory_offset: true,
+            memory_offset_min_mhz: -1000,
+            memory_offset_max_mhz: 3000,
+            ..Default::default()
+        };
+        let (p, notes) =
+            build_apply_profile(current.clone(), &nvidia, &Opts::parse(&args("--power 130 --mem 3500"))).unwrap();
+        assert_eq!((p.power_limit_percent, p.memory_offset_mhz, notes.len()), (130, 3500, 0));
+    }
+
+    /// A line that does not say what it means changes nothing: each of these used to run anyway.
+    #[test]
+    fn unclear_options_are_refused_before_a_card_is_touched() {
+        let store = temp_store("unclear");
+        for (line, says) in [
+            ("apply --mock --power 90 --gpu", "--gpu needs a value"),
+            ("apply --mock --gpu --power 90", "--gpu needs a value"),
+            ("apply --mock --gpu= --power 90", "--gpu needs a value"),
+            ("apply --mock --powr 90", "'apply' has no option --powr"),
+            ("apply --mock --power", "--power needs a value"),
+            ("apply --mock --power 90 95", "'95' does not belong"),
+            ("apply --mock", "at least one setting"),
+            ("apply --mock --gpu 0", "at least one setting"),
+            ("reset --mock --power 90", "'reset' has no option --power"),
+            ("reset 1 --mock", "'1' does not belong"),
+            ("info --mock --nope", "'info' has no option --nope"),
+            ("apply-profile Slot 1 --mock", "in quotes"),
+            ("startup --status=1", "--status takes no value"),
+            ("startup --enable", "--enable needs a value"),
+        ] {
+            let (code, out, err) = run_mock(line, &store);
+            assert_eq!((code, out.as_str()), (2, ""), "{line}: {err}");
+            assert!(err.contains(says), "{line}: {err}");
+        }
+        for line in ["apply --mock --gpu one --power 90", "monitor --mock --interval soon"] {
+            let (code, _, err) = run_mock(line, &store);
+            assert_eq!(code, 2, "{line}");
+            assert!(err.contains("not a number"), "{line}: {err}");
+        }
+        for line in ["reset --mock --help", "apply -h", "help"] {
+            let (code, out, _) = run_mock(line, &store);
+            assert_eq!(code, 0, "{line}");
+            assert!(out.contains("apply-profile <name>") && !out.contains("Reset to defaults"), "{line}: {out}");
+        }
+        for line in ["apply --mock multi --gpu=1 --power=90", "apply --GPU 0 --Mock --Power 90", "reset --mock --gpu 0"]
+        {
+            let (code, _, err) = run_mock(line, &store);
+            assert_eq!(code, 0, "{line}: {err}");
+        }
+        let (code, out, _) = run_mock("--version", &store);
+        assert_eq!((code, out), (0, format!("Roch GPU {}\n", env!("CARGO_PKG_VERSION"))));
+        let _ = std::fs::remove_dir_all(store);
+    }
+
+    /// Every option the program reads is one its command accepts.
+    #[test]
+    fn the_documented_options_are_accepted() {
+        for line in USAGE.lines().filter_map(|l| l.trim().strip_prefix("RochGPU.exe ")) {
+            let verb = line.split_whitespace().next().unwrap();
+            for option in
+                line.split([' ', '[', ']']).filter_map(|w| w.strip_prefix("--")).filter(|_| verb != "--version")
+            {
+                assert!(option_of(verb, option).is_some(), "{verb} --{option}");
+            }
+        }
     }
 
     #[test]
@@ -1505,7 +1770,7 @@ mod tests {
             (code, err.as_str()),
             (2, "A numeric option was not a number. Values are plain integers, e.g. --core 120 --power 110.\n")
         );
-        let (code, _, err) = run_mock("apply --mock --gpu 3", &store);
+        let (code, _, err) = run_mock("apply --mock --gpu 3 --core 15", &store);
         assert_eq!(
             (code, err.as_str()),
             (2, format!("No GPU at that --gpu index. Run '{EXE_NAME} info' to list what was found.\n").as_str())
@@ -1514,7 +1779,7 @@ mod tests {
         assert_eq!((code, out.as_str()), (0, "Reset to defaults.\n"));
         let (code, _, err) = run_mock("apply-profile --mock", &store);
         assert_eq!(code, 2);
-        assert!(err.starts_with("Profile '--mock' not found in "), "{err}");
+        assert_eq!(err, "profile name required\n", "an option is not a profile name");
         let (code, _, err) = run_mock("domains --mock", &store);
         assert_eq!(
             (code, err.as_str()),

@@ -1493,7 +1493,10 @@ impl TuningService {
             // Whatever the card is already carrying — possibly from an earlier run — decides
             // whether its live voltage can be trusted as "stock".
             refresh_live_voltage_state(drv.backend.as_mut(), index, &mut st);
-            message = format!("Selected {} via {}", st.device(index).name, st.backend_name);
+            // With the address: two cards of one model share a name.
+            let device = st.device(index);
+            let at = if device.bus_id.is_empty() { String::new() } else { format!(" ({})", device.bus_id) };
+            message = format!("Selected {}{at} via {}", device.name, st.backend_name);
         }
         self.inner.events.logs(logs);
         self.log(&message);

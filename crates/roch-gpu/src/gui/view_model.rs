@@ -275,7 +275,15 @@ enum StartupPlan {
 
 /// How to name a card's bus in a label: `bus 5` from the number the backend read, else the backend's
 /// whole address, `None` when there is nothing to tell apart by.
-fn short_bus(d: &GpuDevice) -> Option<String> {
+///
+/// A PCI address (Linux) counts in hexadecimal, and its own digits are what the GPU menu, the log and
+/// `lspci` show: the card at 0000:19:00.0 is on bus 19 there, not 25.
+pub(super) fn short_bus(d: &GpuDevice) -> Option<String> {
+    if let [_, bus, _] | [bus, _] = d.bus_id.split(':').collect::<Vec<_>>()[..]
+        && d.pci_bus.is_some()
+    {
+        return Some(format!("bus {bus}"));
+    }
     if let Some(bus) = d.pci_bus {
         return Some(format!("bus {bus}"));
     }
@@ -423,7 +431,11 @@ impl MainViewModel {
         // Gated levers an earlier run left on the card: a memory clock lock outlives the app, and
         // the card cannot report it. Take them over, so the XOC window shows them live and Disable
         // releases them. A record that cannot be checked against the card is left for next time.
-        let on_record = shared.settings().levers_on_card_by_gpu.get(&name).cloned();
+        let key = vm.card_key();
+        let on_record = {
+            let s = shared.settings();
+            s.levers_on_card_by_gpu.get(&key).or_else(|| s.levers_on_card_by_gpu.get(&name)).cloned()
+        };
         let mut record_unchecked = false;
         if svc.applied_profile().is_none()
             && let Some(rec) = &on_record
@@ -442,7 +454,8 @@ impl MainViewModel {
         // the fan half comes from the last slot applied on this card, or the logon profile.
         let (last_name, startup_name) = {
             let s = shared.settings();
-            (s.last_profile_by_gpu.get(&name).cloned(), s.startup_profile.clone())
+            let last = s.last_profile_by_gpu.get(&key).or_else(|| s.last_profile_by_gpu.get(&name));
+            (last.cloned(), s.startup_profile.clone())
         };
         let load = |n: &Option<String>| -> Option<TuningProfile> {
             n.as_deref().filter(|n| !n.is_empty()).and_then(|n| shared.store.load(n).ok().flatten())
@@ -1751,7 +1764,7 @@ impl MainViewModel {
             return text;
         }
         match &self.telemetry {
-            None => "Limiter — open the monitor to sample".into(),
+            None => "Limiter — open Telemetry to sample".into(),
             Some(t) if t.limit_reason == "Unavailable" => "Limiter status not reported".into(),
             Some(t) if t.limit_reason.is_empty() || t.limit_reason == "None" => "No active limiter".into(),
             Some(t) => format!("Limited by {}", t.limit_reason.to_lowercase()),
@@ -1800,6 +1813,27 @@ impl MainViewModel {
         self.applied_summary = self.build_applied_summary(&readback);
     }
 
+    /// The XOC rails that are not at the driver's own limits, for the summary: a card with a raised
+    /// ceiling is not at stock voltage, whatever its slider says. Counts a ceiling an earlier session
+    /// left raised too, by the same rule as [`Self::xoc_status_text`].
+    fn moved_rails(&self, a: &GpuTuningState) -> Vec<String> {
+        let (c, armed) = (&self.caps, self.shared.service.armed_on_card());
+        let nvvdd = (a.voltage_rail_floor_mv, a.voltage_rail_max_mv);
+        let msvdd = (a.msvdd_rail_floor_mv, a.msvdd_rail_max_mv);
+        [
+            ("NVVDD", XocLever::NVVDD, nvvdd, (c.voltage_rail_stock_floor_mv, self.stock_nvvdd_max_mv())),
+            ("MSVDD", XocLever::MSVDD, msvdd, (c.msvdd_rail_stock_floor_mv, self.stock_msvdd_max_mv())),
+        ]
+        .into_iter()
+        .filter(|(_, lever, live, stock)| live.1 > 0 && (live.1 > stock.1 || (armed.has(*lever) && live != stock)))
+        .map(
+            |(name, _, (floor, max), _)| {
+                if floor > 0 { format!("{name} {floor}–{max} mV") } else { format!("{name} max {max} mV") }
+            },
+        )
+        .collect()
+    }
+
     fn build_applied_summary(&self, rb: &Readback) -> String {
         let Some(p) = self.shared.service.applied_profile() else {
             return NOTHING_APPLIED.into();
@@ -1836,16 +1870,18 @@ impl MainViewModel {
             }
             VoltageControlStyle::Percent => format!("limit {}%", a.voltage_boost_percent),
             _ => {
-                if rb.lock_mv > 0 {
+                let set = if rb.lock_mv > 0 {
                     let how = self.shared.service.voltage_lock_mechanism();
                     let via =
                         if matches!(how.as_str(), "none" | "n/a" | "") { String::new() } else { format!(" via {how}") };
-                    format!("{} mV{via}", rb.lock_mv)
+                    Some(format!("{} mV{via}", rb.lock_mv))
                 } else if a.voltage_boost_percent > 0 {
-                    format!("boost +{}%", a.voltage_boost_percent)
+                    Some(format!("boost +{}%", a.voltage_boost_percent))
                 } else {
-                    "stock".into()
-                }
+                    None
+                };
+                let parts: Vec<String> = set.into_iter().chain(self.moved_rails(a)).collect();
+                if parts.is_empty() { "stock".into() } else { parts.join(", ") }
             }
         };
         let mem = if c.memory_clock_is_absolute {
@@ -2323,11 +2359,41 @@ impl MainViewModel {
         self.xoc_armed = XocLever(self.xoc_armed.0 | (levers.0 & !self.main_clock_levers().0));
     }
 
+    /// What the settings call this card where they say what it is running: its name, and on a machine
+    /// with two of the same the slot too. By name alone, a profile applied to one of a pair lit up as
+    /// the other's.
+    fn card_key(&self) -> String {
+        let device = &self.device;
+        if self.shared.service.devices().iter().filter(|d| d.name == device.name).count() > 1 {
+            format!("{} ({})", device.name, device.bus_id)
+        } else {
+            device.name.clone()
+        }
+    }
+
+    /// Note the profile now on this card, for the next launch, or that none is.
+    fn remember_last_profile(&mut self, profile: Option<&str>) {
+        let key = self.card_key();
+        let changed = {
+            let last = &mut self.shared.settings().last_profile_by_gpu;
+            // A pair's shared entry, from before they were told apart, says nothing about either.
+            let shared_entry = key != self.device.name && last.remove(&self.device.name).is_some();
+            let entry = match profile {
+                Some(p) => last.insert(key, p.to_string()).as_deref() != Some(p),
+                None => last.remove(&key).is_some(),
+            };
+            shared_entry || entry
+        };
+        if changed {
+            self.shared.save_settings();
+        }
+    }
+
     /// Record which gated levers are on the card now, with the values that landed, for the next run
     /// (see `LeversOnCard`). Called after every driver job that can move a lever. The service keeps
     /// what was written; the editor may hold edits not yet sent, which must not be recorded as live.
     fn remember_levers_on_card(&mut self) {
-        let name = self.device.name.clone();
+        let name = self.card_key();
         let record = self.shared.service.levers_on_card_record(boot_time_unix_s().unwrap_or(0));
         let changed = {
             let mut s = self.shared.settings();
@@ -2525,16 +2591,7 @@ impl MainViewModel {
                     self.refresh_driver_owned_rail_ceilings(&readback.state);
                     // Only a name that can be loaded again ("Session" is never written).
                     if name_saved {
-                        let changed = self
-                            .shared
-                            .settings()
-                            .last_profile_by_gpu
-                            .insert(self.device.name.clone(), profile_name.clone())
-                            .as_deref()
-                            != Some(profile_name.as_str());
-                        if changed {
-                            self.shared.save_settings();
-                        }
+                        self.remember_last_profile(Some(&profile_name));
                     }
                     if let Some(n) = slot {
                         if errors.is_empty() {
@@ -2559,6 +2616,10 @@ impl MainViewModel {
                         self.load_into_editor(&stock);
                         self.xoc_armed = XocLever::NONE;
                         self.mark_clean();
+                        // The lit slot says what the card is running, and it is running none of them.
+                        self.set_active_slot(0);
+                        self.set_selected_profile(None);
+                        self.remember_last_profile(None);
                         self.set_status("Reset to driver defaults");
                     }
                     Err(e) => self.set_status_error(e.message),

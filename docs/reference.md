@@ -130,6 +130,9 @@ an out-of-range value is ignored with a note rather than clamped. Profiles saved
 are refused when their values would not mean the same thing on this one (another vendor, Intel,
 or RDNA 3).
 
+A command with an option it does not know, or with a value missing, is refused before anything is
+written. `--version` prints the version, and `--help` works after any command.
+
 `--gpu <n>` selects the card, `--mock` uses a simulated GPU. Anything that writes needs an elevated
 terminal. Passing a gated flag arms that lever for that apply; any lever you don't name goes back to
 the driver's own value.

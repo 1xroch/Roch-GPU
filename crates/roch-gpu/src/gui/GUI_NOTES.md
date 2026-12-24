@@ -68,7 +68,7 @@ eframe). eframe 0.37's `App` trait is `logic(ctx, frame)` + `ui(ui, frame)` (no 
   (`SizeToContent`), via `ViewportCommand::InnerSize` from `RochApp::ui`.
 * Every other window is an **immediate viewport** owned by `RochApp` as `Option<T>` (`None` =
   closed). Each frame `RochApp::show_children` builds a `WinCtx { vm: &mut MainViewModel, shared,
-  icon, dark, main_rect }` and calls `T::show(&mut self, ctx, &mut WinCtx) -> bool` (false = the user
+  icon, dark, main }` and calls `T::show(&mut self, ctx, &mut WinCtx) -> bool` (false = the user
   closed it). Inside, call `self.chrome.frame(ui.ctx(), w.dark)` first: it sends the title-bar theme
   (`ViewportCommand::SetTheme`, i.e. the DWM dark title bar) on open and on every switch, handles a
   pending focus request and reports close. `ChildChrome::fit(ctx, size)` = `SizeToContent`.
@@ -81,8 +81,9 @@ eframe). eframe 0.37's `App` trait is `logic(ctx, frame)` + `ui(ui, frame)` (no 
   Renderers share an immutable `Arc<Prefs>` snapshot; publish a new snapshot after edits.
 * Placement: `Placement::RightOfOwner` (Monitor, Info: `Left = main.Right + 8`), `CenterOwner`
   (XOC, Fan, Curve). Build the viewport with `self.chrome.builder(title, size, icon, placement,
-  main_rect)`: the position is worked out once, on open (part 2 fix — recomputing it from the main
-  window every frame dragged every child along whenever the main window grew a line).
+  main)`: the position is worked out once, on open (part 2 fix — recomputing it from the main
+  window every frame dragged every child along whenever the main window grew a line). On X11 the
+  position is moved back until the window fits the screen; on Windows `WindowMaintenance` does that.
 * `windows::Tap<T>`: a window's own telemetry subscription. `Tap::listen(svc, ctx, |svc, t| ..)`
   runs the closure **on the polling thread** right after each foreground sample (outside the driver
   lock), so per-sample driver reads (Monitor: `measure_extra_clocks`; Curve: voltage lock + ceiling)
@@ -263,3 +264,13 @@ half away from zero; those go through `roch_core::util::dotnet_custom`.
 
 Not done: exe resource icon. Not exercised against real hardware: the NVIDIA voltage-lock flatten
 path and the cap drawing (mock is not NVIDIA; the logic is unit-tested).
+
+Window sizes on Linux: Hyprland ignores a window that asks to be resized, but not one that can only be
+one size, so `ChildChrome::resize` and the main window name their new size as minimum and maximum too.
+A child window relaxes its limits after `FITTING_FRAMES`. egui drops a limit equal to the last one the
+builder named, so `resize` also sends the commands itself. A child keeps its size in points when Scale
+changes, and remembers the size it had before the screen was too small for it. The main window's bottom
+block is measured before it is drawn; what the measure was out by is carried to the next frame.
+
+Dragging a curve point goes by `pointer.delta()`, not `is_moving()`: the latter wants three moves in a
+tenth of a second, so a slow drag did nothing.

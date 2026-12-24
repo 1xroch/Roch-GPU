@@ -99,11 +99,12 @@ impl FanWindow {
         }
         let builder = self
             .chrome
-            .builder("Fan Control", vec2(WIDTH, 697.0), w.icon, Placement::CenterOwner, w.main_rect)
+            .builder("Fan Control", vec2(WIDTH, 697.0), w.icon, Placement::CenterOwner, w.main)
             .with_min_inner_size(self.chrome.min_size(vec2(460.0, 200.0)));
         ctx.show_viewport_immediate(Self::id(), builder, |ui, _class: ViewportClass| {
             let closed = self.chrome.frame(ui, w.dark);
-            let width = ui.ctx().input(|i| i.viewport().inner_rect.map(|r| r.width())).unwrap_or(WIDTH);
+            // Not `inner_rect`: Wayland does not say where a window is, so there it is always missing.
+            let width = ui.ctx().content_rect().width();
             let resp = content_frame(ui.ctx(), 12).show(ui, |ui| {
                 ui.set_width(width - 24.0);
                 egui::ScrollArea::vertical()
@@ -221,9 +222,12 @@ impl FanWindow {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let name = fan_label(i, count);
-                ui.label(RichText::new(name).font(theme::bold(BODY)).color(p.text));
+                // The duty picked, beside what the fan is doing now: a slider alone never says "40".
+                ui.label(RichText::new(format!("{name}: ")).font(theme::bold(BODY)).color(p.text));
+                ui.label(RichText::new(format!("{} %", sliders[i])).font(theme::bold(BODY)).color(p.accent));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(&self.readouts[i]).font(theme::regular(BODY)).color(p.text));
+                    let now = format!("now {}", self.readouts[i]);
+                    ui.label(RichText::new(now).font(theme::regular(BODY)).color(p.text));
                 });
             });
             ui.add_space(1.0);
@@ -428,7 +432,8 @@ impl FanWindow {
                 i.pointer.primary_pressed(),
                 i.pointer.secondary_pressed(),
                 i.pointer.primary_down(),
-                i.pointer.is_moving(),
+                // Not `is_moving`: that takes three moves in a tenth of a second, so a slow drag stood still.
+                i.pointer.delta() != egui::Vec2::ZERO,
                 i.pointer.primary_released(),
                 i.pointer.interact_pos(),
                 i.time,

@@ -616,6 +616,24 @@ fn telemetry_comes_from_hwmon_and_metrics() {
 }
 
 #[test]
+fn a_sample_taken_as_the_card_goes_idle_does_not_become_the_minimum() {
+    let (tree, device) = rdna3("idle-sample");
+    // What an idle RX 7900 XT publishes now and then: regulators at 0 °C, rails at 0 and 3198 mV.
+    let mut metrics = METRICS;
+    metrics[10..16].fill(0);
+    metrics[104..106].copy_from_slice(&3198u16.to_le_bytes());
+    metrics[108..110].fill(0);
+    fs::write(device.join("gpu_metrics"), metrics).unwrap();
+    let (mut b, _) = backend(&tree);
+    let t = b.read_telemetry(0).unwrap();
+    let found = |key: &str| t.supplemental_sensors.iter().any(|s| s.key == key);
+    for key in ["amdgpu:vr_gfx", "amdgpu:vr_mem", "amdgpu:vr_soc", "amdgpu:v_soc", "amdgpu:v_mem"] {
+        assert!(!found(key), "{key} is not a reading");
+    }
+    assert!(found("amdgpu:vclk0") && found("amdgpu:pcie_width"), "the rest of the sample stands");
+}
+
+#[test]
 fn a_thermal_bit_on_a_cold_card_is_not_reported_but_one_near_its_limit_is() {
     let (tree, device) = rdna3("thermal");
     let hw = device.join("hwmon/hwmon3");
@@ -718,10 +736,17 @@ fn clock_edits_are_committed_one_by_one_and_read_back() {
         [
             "pp_od_clk_voltage s 1 2400",
             "pp_od_clk_voltage c",
+            // From here each commit carries what is already set.
+            "pp_od_clk_voltage s 1 2400",
             "pp_od_clk_voltage s 0 700",
             "pp_od_clk_voltage c",
+            "pp_od_clk_voltage s 0 700",
+            "pp_od_clk_voltage s 1 2400",
             "pp_od_clk_voltage m 1 1300",
             "pp_od_clk_voltage c",
+            "pp_od_clk_voltage s 0 700",
+            "pp_od_clk_voltage s 1 2400",
+            "pp_od_clk_voltage m 1 1300",
             "pp_od_clk_voltage vo -60",
             "pp_od_clk_voltage c",
         ]
@@ -979,6 +1004,7 @@ fn every_commit_carries_the_fan_settings() {
     // Stock fans: nothing extra is staged.
     b.set_voltage_curve_offset(0, -30, 0).unwrap();
     assert_eq!(sim.log(), ["pp_od_clk_voltage vo -30", "pp_od_clk_voltage c"]);
+    b.set_voltage_curve_offset(0, 0, 0).unwrap();
 
     // A curve commit carries Zero RPM off.
     b.set_zero_rpm(0, false).unwrap();
@@ -1003,16 +1029,134 @@ fn every_commit_carries_the_fan_settings() {
         ]
     );
 
-    // A Zero RPM commit carries the curve.
+    // A Zero RPM commit carries the voltage and the curve.
     sim.0.lock().unwrap().log.clear();
     b.set_zero_rpm(0, true).unwrap();
-    assert_eq!(sim.log()[5..], ["fan_zero_rpm_enable 1", "fan_zero_rpm_enable c"]);
+    assert_eq!(sim.log()[0], "pp_od_clk_voltage vo -50");
+    assert_eq!(sim.log()[6..], ["fan_zero_rpm_enable 1", "fan_zero_rpm_enable c"]);
 
     // One staged table: the commit through one file leaves nothing pending in the others.
     assert_eq!(sim.pending(), 0);
     let s = b.read_tuning_state(0).unwrap();
     assert_eq!((s.voltage_offset_mv, s.fan_percent, s.zero_rpm), (-50, 50, true));
     assert!(fs::read_to_string(device.join(FAN_CURVE_FILE)).unwrap().contains("4: 100C 50%"));
+}
+
+/// The settings each commit in `log` carried, in order. A fan curve restore is a commit too, and so
+/// is a write of the power limit to or from a value above stock (265 W here), which clears nothing.
+fn carried(log: &[String]) -> Vec<std::collections::BTreeSet<String>> {
+    let (mut commits, mut staged) = (Vec::new(), std::collections::BTreeSet::new());
+    for line in log {
+        let (control, value) = line.rsplit_once(' ').unwrap();
+        match control.split(' ').next().unwrap() {
+            "fan_curve" | "fan_zero_rpm_enable" | "pp_od_clk_voltage" if value == "c" => {
+                commits.push(std::mem::take(&mut staged));
+            }
+            "fan_curve" => {
+                staged.insert("fan curve".to_string());
+                if value == "r" {
+                    commits.push(staged.clone());
+                }
+            }
+            "power1_cap" => {
+                staged.insert("power".to_string());
+                commits.push(staged.clone());
+            }
+            _ => {
+                staged.insert(control.to_string());
+            }
+        }
+    }
+    commits
+}
+
+/// Under load, a fan curve commit on its own let an RX 7900 XT held at 2100 MHz run at 2250, while
+/// the driver's file went on saying 2100. Whatever is changed last, the commit has to carry the rest.
+#[test]
+fn every_commit_carries_the_clocks_and_the_voltage_offset() {
+    let (tree, _) = rdna3("clock-restage");
+    let (mut b, sim) = backend(&tree);
+    b.set_voltage_curve_offset(0, -40, 0).unwrap();
+    b.set_core_offset(0, 2100).unwrap();
+    let clocks = ["pp_od_clk_voltage s 1", "pp_od_clk_voltage vo"];
+    type Change = fn(&mut AmdgpuBackend) -> Result<()>;
+    let changes: [(&str, Change); 7] = [
+        ("core clock", |b| b.set_core_offset(0, 2200)),
+        ("voltage", |b| b.set_voltage_curve_offset(0, -50, 0)),
+        ("fan speed", |b| b.set_fan_speed(0, -1, 60)),
+        ("Zero RPM off", |b| b.set_zero_rpm(0, false)),
+        ("fans to auto", |b| b.set_fan_auto(0)),
+        ("Zero RPM on", |b| b.set_zero_rpm(0, true)),
+        ("memory at stock", |b| b.set_memory_offset(0, 1250)),
+    ];
+    for (what, change) in changes {
+        sim.0.lock().unwrap().log.clear();
+        change(&mut b).unwrap();
+        let log = sim.log();
+        // The commit that follows a restore finds nothing changed, and the driver skips it.
+        let commits: Vec<_> = carried(&log).into_iter().filter(|c| !c.is_empty()).collect();
+        assert!(!commits.is_empty(), "{what}: {log:?}");
+        for commit in commits {
+            assert!(clocks.iter().all(|&c| commit.contains(c)), "{what} dropped a clock or the voltage: {log:?}");
+        }
+    }
+    let s = b.read_tuning_state(0).unwrap();
+    assert_eq!((s.core_offset_mhz, s.voltage_offset_mv), (2200, -50));
+
+    // Back at stock there is nothing left to carry.
+    b.reset_to_defaults(0).unwrap();
+    sim.0.lock().unwrap().log.clear();
+    b.set_fan_speed(0, -1, 60).unwrap();
+    assert_eq!(sim.log().len(), 6, "{:?}", sim.log());
+}
+
+/// The driver sends a power limit above stock in the same table, so a commit without it would lose
+/// it and setting it alone would lose the rest. Up to stock it is a separate message.
+#[test]
+fn a_raised_power_limit_is_carried_and_carries_the_rest() {
+    let (tree, _) = rdna3("power-restage");
+    let (mut b, sim) = backend(&tree);
+    b.set_core_offset(0, 2100).unwrap();
+    b.set_fan_speed(0, -1, 60).unwrap();
+    sim.0.lock().unwrap().log.clear();
+    b.set_power_limit(0, -10).unwrap();
+    assert_eq!(sim.log(), ["power1_cap 239000000"], "a lowered limit goes on its own");
+    b.set_voltage_curve_offset(0, -40, 0).unwrap();
+    assert_eq!(sim.log().iter().filter(|l| l.starts_with("power1_cap")).count(), 1, "{:?}", sim.log());
+
+    for percent in [5, 0] {
+        sim.0.lock().unwrap().log.clear();
+        b.set_power_limit(0, percent).unwrap();
+        let log = sim.log();
+        let last = carried(&log).pop().unwrap();
+        let all = ["fan curve", "power", "pp_od_clk_voltage s 1", "pp_od_clk_voltage vo"];
+        assert_eq!(last.iter().map(String::as_str).collect::<Vec<_>>(), all, "{percent} %: {log:?}");
+    }
+
+    b.set_power_limit(0, 5).unwrap();
+    sim.0.lock().unwrap().log.clear();
+    b.set_fan_auto(0).unwrap();
+    b.set_core_offset(0, 2200).unwrap();
+    let log = sim.log();
+    assert!(carried(&log).iter().all(|commit| commit.contains("power")), "{log:?}");
+    assert_eq!(b.read_tuning_state(0).unwrap().power_limit_percent, 5);
+}
+
+/// RDNA 2 is sent the whole table by every commit, so nothing needs repeating there.
+#[test]
+fn older_cards_get_only_the_edit() {
+    let tree = Tree::new("whole-table");
+    let device = tree.card("card0", "0000:01:00.0", "amdgpu");
+    tree.awake_sensors(&device);
+    tree.overdrive(&device, OD_RDNA3);
+    tree.graphics_core(&device, 10);
+    let (mut b, sim) = backend(&tree);
+    b.set_core_offset(0, 2400).unwrap();
+    b.set_voltage_curve_offset(0, -40, 0).unwrap();
+    assert_eq!(
+        sim.log(),
+        ["pp_od_clk_voltage s 1 2400", "pp_od_clk_voltage c", "pp_od_clk_voltage vo -40", "pp_od_clk_voltage c"]
+    );
 }
 
 #[test]

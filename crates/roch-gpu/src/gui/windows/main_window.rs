@@ -81,15 +81,26 @@ pub fn show(ui: &mut Ui, vm: &mut MainViewModel, icon: Option<&TextureHandle>, a
 
             // The elastic gap: the Apply panel and the footer sit at the bottom of a window that is at
             // least MIN_HEIGHT tall, as in the WPF grid's star row.
+            // They are measured before they are drawn. What the measure was out by last time (a font whose
+            // rows round up at this scale) counts too, or the content is that much taller than the window.
             let footer_layout = measure_bottom(child, vm, &prefs);
-            let natural = (controls_bottom - top) + footer_layout.total_h;
+            let measured = footer_layout.total_h;
+            let error_id = egui::Id::unique("roch_gpu_bottom_measure_error");
+            let error: f32 = child.data(|d| d.get_temp(error_id)).unwrap_or(0.0);
+            let natural = (controls_bottom - top) + measured + error;
             let available = full.height() - TITLE_H - 16.0;
             if available > natural {
                 child.add_space(available - natural);
             }
+            let bottom_top = child.cursor().top();
             apply_panel(child, vm);
             footer(child, vm, &prefs, footer_layout, actions);
-            natural
+            let drawn = child.cursor().top() - bottom_top;
+            if (drawn - measured - error).abs() > 0.1 {
+                child.data_mut(|d| d.insert_temp(error_id, drawn - measured));
+                child.ctx().request_repaint();
+            }
+            (controls_bottom - top) + drawn
         })
         .inner;
     TITLE_H + 16.0 + natural
@@ -263,7 +274,8 @@ fn format_gpu_temp(t: Option<&roch_core::GpuTelemetry>) -> String {
 }
 
 fn format_gpu_power(t: Option<&roch_core::GpuTelemetry>) -> String {
-    match t.map(|s| s.power_watts).filter(|v| v.is_finite() && *v >= 0.0) {
+    // Zero is a driver that does not report it, as in the voltage below: a card that is on draws something.
+    match t.map(|s| s.power_watts).filter(|v| v.is_finite() && *v > 0.0) {
         Some(v) => format!("{v:.1} W"),
         None => "--".into(),
     }
@@ -566,6 +578,12 @@ fn profile_bar(ui: &mut Ui, vm: &mut MainViewModel, actions: &mut Vec<MainAction
     });
 }
 
+/// Whether the "Unapplied changes" line has its space even while there are none. On Windows the window
+/// grows for it. A Wayland compositor resizes a window about its middle, so there every first edit and
+/// every Apply would move the buttons under the pointer.
+const KEEP_PENDING_LINE: bool = cfg!(not(windows));
+const PENDING_GAP: f32 = 6.0;
+
 struct FooterLayout {
     total_h: f32,
     overflow: Option<String>,
@@ -573,7 +591,9 @@ struct FooterLayout {
 
 fn measure_bottom(ui: &mut Ui, vm: &MainViewModel, prefs: &crate::gui::preferences::Prefs) -> FooterLayout {
     // Apply panel: margin 12 + padding 6+6 + button 42 (+ the pending line), then the footer block.
-    let pending = if vm.pending_changes() { 6.0 + theme::pitch(15.0) } else { 0.0 };
+    // The label is as tall as the font makes it: 15.8 px in JetBrains Mono, where Consolas takes 14.
+    let line = theme::pitch(15.0).max(row_height(ui));
+    let pending = if vm.pending_changes() || KEEP_PENDING_LINE { PENDING_GAP + line } else { 0.0 };
     let w = footer_inner_width(ui);
     let error = if vm.status_is_error { wrapped_height(ui, &vm.status, w) } else { 0.0 };
     let summary = if prefs.show_applied_summary { summary_height(ui, vm, w) + SUMMARY_GAP } else { 0.0 };
@@ -602,9 +622,12 @@ fn wrapped_height(ui: &Ui, text: &str, w: f32) -> f32 {
     ui.painter().layout(text.to_string(), theme::regular(BODY), Color32::WHITE, w).size().y
 }
 
+fn row_height(ui: &Ui) -> f32 {
+    ui.painter().layout_no_wrap("Ag".into(), theme::regular(BODY), Color32::WHITE).size().y
+}
+
 fn summary_height(ui: &Ui, vm: &MainViewModel, w: f32) -> f32 {
-    let row = ui.painter().layout_no_wrap("Ag".into(), theme::regular(BODY), Color32::WHITE).size().y;
-    wrapped_height(ui, vm.applied_summary(), w).min(row * SUMMARY_ROWS as f32 + 1.0)
+    wrapped_height(ui, vm.applied_summary(), w).min(row_height(ui) * SUMMARY_ROWS as f32 + 1.0)
 }
 
 /// The footer's status text: the busy label while working, otherwise the last status message.
@@ -663,8 +686,11 @@ fn apply_panel(ui: &mut Ui, vm: &mut MainViewModel) {
             }
         });
         if vm.pending_changes() {
-            ui.add_space(6.0);
+            ui.add_space(PENDING_GAP);
             widgets::label(ui, "Unapplied changes", p.warn, false);
+        } else if KEEP_PENDING_LINE {
+            ui.add_space(PENDING_GAP);
+            widgets::label(ui, " ", p.warn, false);
         }
     });
 }
@@ -764,6 +790,7 @@ mod tests {
         };
         assert_eq!(format_gpu_temp(Some(&sample)), "42 °C");
         assert_eq!(format_gpu_power(Some(&sample)), "184.6 W");
+        assert_eq!(format_gpu_power(Some(&GpuTelemetry::default())), "--", "not reported is not zero watts");
         assert_eq!(format_gpu_voltage(Some(&sample)), "925 mV");
 
         // Falls back to measured NVVDD when VID voltage is unavailable.

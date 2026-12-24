@@ -190,7 +190,7 @@ impl CurveWindow {
         }
         let builder = self
             .chrome
-            .builder("Voltage / Frequency curve", vec2(960.0, 620.0), w.icon, Placement::CenterOwner, w.main_rect)
+            .builder("Voltage / Frequency curve", vec2(960.0, 620.0), w.icon, Placement::CenterOwner, w.main)
             .with_min_inner_size(self.chrome.min_size(vec2(700.0, 460.0)));
         ctx.show_viewport_immediate(Self::id(), builder, |ui, _class: ViewportClass| {
             let closed = self.chrome.frame(ui, w.dark);
@@ -487,7 +487,8 @@ impl CurveWindow {
                 i.pointer.primary_pressed(),
                 i.pointer.secondary_pressed(),
                 i.pointer.primary_down(),
-                i.pointer.is_moving(),
+                // Not `is_moving`: that takes three moves in a tenth of a second, so a slow drag stood still.
+                i.pointer.delta() != egui::Vec2::ZERO,
                 i.pointer.interact_pos(),
                 i.time,
                 i.modifiers,

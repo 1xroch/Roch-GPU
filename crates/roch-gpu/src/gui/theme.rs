@@ -138,6 +138,24 @@ impl Palette {
     }
 }
 
+impl Palette {
+    /// Text on [`Self::selected`]. White, as on the stock red, unless the accent someone picked is too
+    /// pale to read it on.
+    pub fn on_selected(&self) -> Color32 {
+        if contrast(Color32::WHITE, self.selected) >= 3.0 { Color32::WHITE } else { Color32::BLACK }
+    }
+}
+
+/// The WCAG contrast ratio between two opaque colours, 1 to 21.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let luminance = |c: Color32| {
+        let [r, g, b, _] = egui::Rgba::from(c).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 fn palette_id() -> Id {
     Id::unique("roch_gpu_palette")
 }
@@ -278,7 +296,9 @@ pub fn apply(ctx: &Context, prefs: &Prefs, dark: bool) {
     ctx.data_mut(|d| d.insert_temp(palette_id(), p));
     let mut style = (*ctx.global_style()).clone();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    v.override_text_color = Some(p.text);
+    // Text gets its colour from the widget states below. An override would paint a picked choice too,
+    // which sits on the accent: the chosen card in the GPU menu was black on red.
+    v.override_text_color = None;
     v.panel_fill = p.bg;
     v.window_fill = p.bg;
     v.window_stroke = Stroke::new(1.0, p.border);
@@ -286,7 +306,7 @@ pub fn apply(ctx: &Context, prefs: &Prefs, dark: bool) {
     v.faint_bg_color = p.panel_alt;
     v.hyperlink_color = p.brand;
     v.selection.bg_fill = p.selected;
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.selection.stroke = Stroke::new(1.0, p.on_selected());
     v.text_cursor.stroke = Stroke::new(1.5, p.text);
     v.popup_shadow = egui::Shadow::NONE;
     v.window_shadow = egui::Shadow::NONE;

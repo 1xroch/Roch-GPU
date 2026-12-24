@@ -32,7 +32,7 @@ impl XocWindow {
     pub fn show(&mut self, ctx: &Context, w: &mut WinCtx) -> bool {
         let builder = self
             .chrome
-            .builder("XOC", vec2(WIDTH, 767.0), w.icon, Placement::CenterOwner, w.main_rect)
+            .builder("XOC", vec2(WIDTH, 767.0), w.icon, Placement::CenterOwner, w.main)
             .with_resizable(false);
         let vm = &mut *w.vm;
         ctx.show_viewport_immediate(Self::id(), builder, |ui, _class: ViewportClass| {

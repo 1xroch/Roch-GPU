@@ -73,11 +73,27 @@ pub fn run(args: &[String]) -> i32 {
     let log_path = store.root_directory().join("roch-gpu.log");
     install_panic_log(log_path.clone());
     if flags.exit_after {
-        // `--exit`: apply the logon profile and quit. No window, so nothing to overlap with.
-        return match startup::start(&flags, store, settings, Arc::new(SchtasksStartup), offer_mock) {
-            Started::Exit(code) => code,
-            Started::Window { .. } => 0,
+        // `--exit`: apply the logon profile and quit. No window, so nothing to overlap with, and nobody
+        // there to be offered a simulated GPU.
+        let mut failed = None;
+        let started = startup::start(&flags, store, settings, Arc::new(SchtasksStartup), |error| {
+            failed = Some(error.to_string());
+            false
+        });
+        let (code, notice) = match started {
+            Started::Exit(code) => (code, failed),
+            Started::Applied { notice } => (i32::from(notice.is_some()), notice),
+            Started::Window { .. } => (0, None),
         };
+        // Only the log said so, and a card left at stock after every logon looks just like a tuned one.
+        #[cfg(not(windows))]
+        if let Some(notice) = &notice {
+            single_instance::release();
+            native::notify_at_logon("Roch GPU: startup profile not applied", notice);
+        }
+        #[cfg(windows)]
+        let _ = notice;
+        return code;
     }
     let startup_prefs =
         preferences::Prefs::from_json(&settings.ui_preferences, settings.dark_mode, settings.poll_interval_ms);
@@ -237,7 +253,7 @@ fn measured_size(shared: &Shared, vm: &mut MainViewModel) -> (f32, f32) {
         output.textures_delta.clear();
     }
     let scale = prefs.ui_scale;
-    ((width * scale).round(), (height.max(main_window::MIN_HEIGHT) * scale).min(TALLEST).round())
+    ((width * scale).round(), (height.max(main_window::MIN_HEIGHT) * scale + 0.5).min(TALLEST).ceil())
 }
 
 /// Wake the window for something another thread just delivered (a sample, a job's result): one
@@ -288,6 +304,7 @@ impl Boot {
         let spawned = std::thread::Builder::new().name("RochGPU startup".into()).spawn(move || {
             match startup::start(&flags, store, settings, tasks, offer_mock) {
                 Started::Exit(code) => Booted::Exit(code),
+                Started::Applied { .. } => Booted::Exit(0), // `--exit` never comes this way
                 Started::Window { shared, minimized } => {
                     crate::trace!("gui: backend ready ({})", shared.service.backend_name());
                     let vm = Box::new(MainViewModel::new(shared.clone()));

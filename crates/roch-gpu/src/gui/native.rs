@@ -74,11 +74,35 @@ pub fn message_box(text: &str, title: &str, buttons: Buttons, icon: Icon) -> boo
     if let Ok(status) = kdialog.status() {
         return status.success();
     }
-    let mut notify = Command::new("notify-send");
-    notify.args(["--app-name=Roch GPU", title, text]);
-    silent(&mut notify);
-    let _ = notify.status();
+    let _ = notify(title, text);
     false
+}
+
+/// A desktop notification. `Ok(false)`: nothing on this desktop took it, which at logon may only mean
+/// not yet. `Err`: there is no `notify-send` to ask.
+#[cfg(not(windows))]
+fn notify(title: &str, text: &str) -> std::io::Result<bool> {
+    use std::process::{Command, Stdio};
+    // The body is markup to most notification daemons, so a name with an ampersand has to be escaped.
+    let body = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut command = Command::new("notify-send");
+    command.args(["--app-name=Roch GPU", "--urgency=critical", "--", title, &body]);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.status().map(|status| status.success())
+}
+
+/// [`notify`] from the logon run, which has no window and can start before the desktop's notification
+/// service does: it is asked again for a while. The terminal gets the message at once.
+#[cfg(not(windows))]
+pub fn notify_at_logon(title: &str, text: &str) {
+    const TRIES: u32 = 15;
+    eprintln!("{title}: {text}");
+    for attempt in 0..TRIES {
+        match notify(title, text) {
+            Ok(false) if attempt + 1 < TRIES => std::thread::sleep(std::time::Duration::from_secs(2)),
+            _ => return,
+        }
+    }
 }
 
 /// Open a URL or a file with its associated program (C# `UseShellExecute = true`).
@@ -120,9 +144,27 @@ pub fn shell_open(target: &str) -> Result<(), String> {
     shell_open_os(std::ffi::OsStr::new(target))
 }
 
+/// `gio` first, for what opens in a terminal: on a desktop `xdg-open` does not know by name, Hyprland
+/// among them, it starts a text editor like Neovim with no terminal around it, so the log never appeared
+/// and the editor stayed behind.
 #[cfg(not(windows))]
 pub fn shell_open_path(path: &std::path::Path) -> Result<(), String> {
-    shell_open_os(path.as_os_str())
+    use std::process::{Command, Stdio};
+    let gio = Command::new("gio")
+        .arg("open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut gio) = gio else { return shell_open_os(path.as_os_str()) };
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        if !gio.wait().is_ok_and(|status| status.success()) {
+            let _ = shell_open_os(path.as_os_str());
+        }
+    });
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -299,6 +341,14 @@ pub fn window_positions(titles: &[&'static str]) -> Vec<(&'static str, (i32, i32
     state.found
 }
 
+/// Whether a window can put itself above the others. Wayland gives a program no way to ask for it.
+pub fn can_stay_on_top() -> bool {
+    // The variables winit goes by when it picks Wayland over X11.
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    cfg!(windows) || !(set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"))
+}
+
+/// Off Windows no position is ever read, so none is saved: the desktop places the windows.
 #[cfg(not(windows))]
 pub fn window_positions(_: &[&'static str]) -> Vec<(&'static str, (i32, i32))> {
     Vec::new()

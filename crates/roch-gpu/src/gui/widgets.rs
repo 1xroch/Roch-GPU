@@ -54,12 +54,12 @@ fn button_impl(
     let pressed = enabled && resp.is_pointer_button_down_on();
     let (mut fill, mut stroke, mut fg, radius) = match kind {
         ButtonKind::Normal => (p.panel_alt, p.border, p.text, 4),
-        ButtonKind::Primary => (p.selected, p.selected, Color32::WHITE, 4),
+        ButtonKind::Primary => (p.selected, p.selected, p.on_selected(), 4),
         ButtonKind::Danger => (p.panel_alt, p.danger, p.text, 4),
         ButtonKind::Header => (p.panel_alt, p.section_border, p.text, 0),
         ButtonKind::Slot { occupied, active } => {
             if active {
-                (p.selected, p.selected, Color32::WHITE, 4)
+                (p.selected, p.selected, p.on_selected(), 4)
             } else if occupied {
                 (p.panel_alt, p.border, p.text, 4)
             } else {
@@ -68,7 +68,7 @@ fn button_impl(
         }
         ButtonKind::Toggle { checked } => {
             if checked {
-                (p.selected, p.selected, Color32::WHITE, 4)
+                (p.selected, p.selected, p.on_selected(), 4)
             } else {
                 (p.panel_alt, p.border, p.text, 4)
             }
@@ -194,9 +194,11 @@ pub fn nudge_button(ui: &mut Ui, glyph: &str, enabled: bool) -> bool {
         ui.ctx().request_repaint_after(Duration::from_millis(30));
     } else if ui.data(|d| d.get_temp::<(f64, f64)>(id).is_some()) {
         ui.data_mut(|d| d.remove::<(f64, f64)>(id));
+    } else if enabled && resp.clicked() {
+        fire = true; // pressed and released between two frames, so it was never seen held down
     }
     let (fill, fg, stroke) = if down {
-        (p.selected, Color32::WHITE, p.border)
+        (p.selected, p.on_selected(), p.border)
     } else if enabled && resp.hovered() {
         (p.panel_alt, p.text, p.brand_hover)
     } else {
@@ -299,7 +301,10 @@ fn paint_slider(ui: &Ui, rect: Rect, x: f32, enabled: bool, h: f32, tw: f32, th:
 
 /// Nudge, slider, nudge — the middle column of a main-window row.
 pub fn nudged_slider(ui: &mut Ui, vm: &mut MainViewModel, f: Field, width: f32, enabled: bool, tight: bool) {
-    ui.horizontal(|ui| {
+    // The row starts at the slider's height. Growing to it left the first arrow centred on the shorter
+    // row it was placed in, 2 px above the slider and the other arrow.
+    let row = vec2(width, if tight { 17.0 } else { theme::pitch(24.0) }.max(ui.spacing().interact_size.y));
+    ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         if nudge_button(ui, "\u{25C0}", enabled) {
             vm.nudge(f, -1);
@@ -351,9 +356,11 @@ pub fn range_slider(ui: &mut Ui, vm: &mut MainViewModel, lo: Field, hi: Field, w
         ui.data_mut(|d| d.remove::<bool>(drag_id));
     }
     let alpha = if enabled { 1.0 } else { 0.35 };
-    let track = Color32::from_rgb(0x3A, 0x3A, 0x42).gamma_multiply(alpha);
-    let span = Color32::from_rgb(0xD3, 0x2F, 0x2F).gamma_multiply(alpha);
-    let thumb = Color32::from_rgb(0xF3, 0xF3, 0xF5).gamma_multiply(alpha);
+    // The other sliders' colours: the fixed pale thumbs of the dark theme were all but invisible on white.
+    let p = pal(ui.ctx());
+    let track = p.border.gamma_multiply(alpha);
+    let span = p.accent.gamma_multiply(alpha);
+    let thumb = p.text.gamma_multiply(alpha);
     let mid = rect.center().y;
     let xl = x_for(rect, THUMB_W, min, max, vm.get(lo));
     let xh = x_for(rect, THUMB_W, min, max, vm.get(hi));
@@ -398,6 +405,7 @@ pub fn value_box(ui: &mut Ui, vm: &mut MainViewModel, f: Field, size: Vec2, enab
         .background_color(p.panel_alt)
         .desired_width(size.x - 8.0);
     let resp = ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, edit)).inner;
+    focus_frame(ui, &resp);
     let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
     if resp.gained_focus() {
         text = vm.input_text(f);
@@ -463,8 +471,8 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: &str, enabled: bool) -> R
     painter.rect(boxr, theme::radius(2), fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
     if *checked {
         let c = boxr.center();
-        painter.line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0)], Stroke::new(2.0, Color32::WHITE));
-        painter.line_segment([c + vec2(-1.0, 3.0), c + vec2(4.0, -3.5)], Stroke::new(2.0, Color32::WHITE));
+        painter.line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0)], Stroke::new(2.0, p.on_selected()));
+        painter.line_segment([c + vec2(-1.0, 3.0), c + vec2(4.0, -3.5)], Stroke::new(2.0, p.on_selected()));
     }
     let fg = if enabled { p.text } else { p.muted };
     painter.galley_with_override_text_color(
@@ -511,10 +519,20 @@ pub fn text_box(ui: &mut Ui, text: &mut String, id: Id, size: Vec2, value: bool,
         .return_key(None::<egui::KeyboardShortcut>)
         .desired_width(size.x - 8.0);
     let resp = ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, edit)).inner;
+    focus_frame(ui, &resp);
     if value && resp.gained_focus() {
         select_all(ui, id, text);
     }
     resp
+}
+
+/// The frame of a box being typed in. egui draws one in the colour of selected text, which is white on
+/// the accent and so invisible on a white window.
+fn focus_frame(ui: &Ui, resp: &Response) {
+    if resp.has_focus() {
+        let stroke = Stroke::new(1.0, pal(ui.ctx()).brand_hover);
+        ui.painter().rect_stroke(resp.rect, theme::radius(2), stroke, StrokeKind::Inside);
+    }
 }
 
 /// Enter was pressed in this (focused) box this frame.

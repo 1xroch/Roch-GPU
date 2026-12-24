@@ -162,7 +162,7 @@ impl MonitorWindow {
         self.receive(ctx, w);
         let builder = self
             .chrome
-            .builder("Roch GPU — Telemetry", vec2(800.0, 900.0), w.icon, Placement::RightOfOwner, w.main_rect)
+            .builder("Roch GPU — Telemetry", vec2(800.0, 900.0), w.icon, Placement::RightOfOwner, w.main)
             .with_min_inner_size(self.chrome.min_size(vec2(740.0, 480.0)));
         ctx.show_viewport_immediate(Self::id(), builder, |ui, _class: ViewportClass| {
             let closed = self.chrome.frame(ui, w.dark);

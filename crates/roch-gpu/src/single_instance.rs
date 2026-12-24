@@ -217,6 +217,13 @@ mod imp {
         true
     }
 
+    /// The socket file stays, answering nobody, as after a crash; the next `claim` replaces it.
+    pub fn release() {
+        if let Ok(mut held) = LISTENER.lock() {
+            *held = None;
+        }
+    }
+
     pub fn already_running() -> bool {
         UnixStream::connect(socket_path()).is_ok()
     }
@@ -249,6 +256,13 @@ mod imp {
 /// True when this process is the first one. Keeps the mutex for the process's life.
 pub fn claim() -> bool {
     imp::claim()
+}
+
+/// Stop being the running copy, for one that is done with the card but not quite finished: a launch in
+/// the meantime opens its own window instead of asking this one, which has none.
+#[cfg(not(windows))]
+pub fn release() {
+    imp::release()
 }
 
 /// Is one already running? Asked before elevating, so it must survive being refused.

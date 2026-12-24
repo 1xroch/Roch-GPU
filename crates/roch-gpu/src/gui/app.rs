@@ -29,7 +29,7 @@ use super::windows::info::InfoWindow;
 use super::windows::main_window::{self, MainAction};
 use super::windows::monitor::MonitorWindow;
 use super::windows::xoc::XocWindow;
-use super::windows::{ChildChrome, WinCtx};
+use super::windows::{ChildChrome, MainPlace, WinCtx};
 
 /// How long a sample waits for the open windows' own per-sample reads before it is drawn.
 const SAMPLE_COALESCE: Duration = Duration::from_millis(30);
@@ -507,7 +507,7 @@ impl RochApp {
             self.asked_for_frames = true;
             let _ = std::thread::Builder::new().name("RochGPU frames".into()).spawn(native::keep_frames_coming);
         }
-        let w = WinCtx { vm: &mut self.vm, shared: &self.shared, icon: &self.icon, dark: self.dark, main_rect: None };
+        let w = WinCtx { vm: &mut self.vm, shared: &self.shared, icon: &self.icon, dark: self.dark, main: None };
         if let Some(window) = &mut self.monitor {
             window.receive(ctx, &w);
         }
@@ -619,8 +619,8 @@ impl RochApp {
     }
 
     fn show_children(&mut self, ctx: &Context) {
-        let main_rect = ctx.input(|i| i.viewport().outer_rect);
-        let mut w = WinCtx { vm: &mut self.vm, shared: &self.shared, icon: &self.icon, dark: self.dark, main_rect };
+        let main = MainPlace::read(ctx);
+        let mut w = WinCtx { vm: &mut self.vm, shared: &self.shared, icon: &self.icon, dark: self.dark, main };
         let mut poll_changed = false;
         if let Some(win) = &mut self.xoc
             && !win.show(ctx, &mut w)
@@ -670,7 +670,7 @@ impl RochApp {
                 ]
             });
         if let Some(window) = &mut self.settings_window
-            && !window.show(ctx, &mut self.prefs, &self.shared, &self.icon, main_rect, &catalog)
+            && !window.show(ctx, &mut self.prefs, &self.shared, &self.icon, main, &catalog)
         {
             self.settings_window = None;
         }
@@ -1010,14 +1010,24 @@ impl eframe::App for RochApp {
         // SizeToContent="Height" with MinHeight="640".
         let max_height =
             ctx.input(|i| i.viewport().monitor_size.map(|size| (size.y - 80.0).max(300.0))).unwrap_or(f32::MAX);
-        let want = needed.max(main_window::MIN_HEIGHT).min(max_height).round();
+        // Up to a size the window can really have, and half a step more for the desktop's own rounding: a
+        // window a fraction too short shows a scrollbar with nowhere to go.
+        let steps = if cfg!(windows) { ctx.pixels_per_point() } else { ctx.zoom_factor() };
+        let want = (needed.max(main_window::MIN_HEIGHT).min(max_height) * steps + 0.5).ceil() / steps;
         let max_width =
             ctx.input(|i| i.viewport().monitor_size.map(|size| (size.x - 40.0).max(420.0))).unwrap_or(f32::MAX);
         let width = main_window::width().min(max_width);
-        if (want - self.content_height).abs() > 1.0 || (width - self.content_width).abs() > 1.0 {
+        if (want - self.content_height).abs() > 0.4 || (width - self.content_width).abs() > 1.0 {
             self.content_height = want;
             self.content_width = width;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(width, want)));
+            let size = vec2(width, want);
+            // Hyprland counts every window as tiled, and a tiled window's own resize request goes
+            // nowhere. A new fixed size does get through, and this window's size is always a fixed one.
+            #[cfg(not(windows))]
+            for limit in [ViewportCommand::MinInnerSize(size), ViewportCommand::MaxInnerSize(size)] {
+                ctx.send_viewport_cmd(limit);
+            }
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
         for a in actions {
             self.handle_action(&ctx, a);

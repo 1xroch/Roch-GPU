@@ -64,10 +64,11 @@ fn wants_elevation(args: &[String]) -> bool {
     !args.iter().any(|a| a == "--mock")
 }
 
-/// Help is the one word both halves answer to; the CLI's version is the useful one.
+/// Help is the one word both halves answer to; the CLI's version is the useful one. Asking for the
+/// version is the other thing people type first, and must not open a window.
 fn wants_command_line(args: &[String]) -> bool {
     match args.first() {
-        Some(first) => !first.starts_with('-') || first == "-h" || first == "--help",
+        Some(first) => !first.starts_with('-') || first == "-h" || first == "--help" || cli::is_version_request(first),
         None => false,
     }
 }
@@ -87,6 +88,7 @@ mod tests {
         assert!(wants_command_line(&v(&["help"])));
         assert!(wants_command_line(&v(&["-h"])));
         assert!(wants_command_line(&v(&["--help"])));
+        assert!(wants_command_line(&v(&["--version"])));
         assert!(!wants_command_line(&v(&[])));
         assert!(!wants_command_line(&v(&["--minimized"])));
         assert!(!wants_command_line(&v(&["--apply-profile", "Slot 1", "--minimized"])));

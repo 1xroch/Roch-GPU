@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor"]
 resolver = "3"
 members = ["crates/roch-core", "crates/roch-nvidia", "crates/roch-amd", "crates/roch-amdgpu", "crates/roch-intel", "crates/roch-gpu", "xtask"]
 
@@ -33,3 +34,8 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "unwind"
+
+# Both close or break the window when the mouse is unplugged at the wrong moment; see vendor/README.md.
+[patch.crates-io]
+winit = { path = "vendor/winit" }
+smithay-clipboard = { path = "vendor/smithay-clipboard" }

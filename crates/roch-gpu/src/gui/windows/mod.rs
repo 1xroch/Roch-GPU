@@ -33,8 +33,22 @@ pub struct WinCtx<'a> {
     pub shared: &'a Shared,
     pub icon: &'a Arc<IconData>,
     pub dark: bool,
-    /// The main window's outer rectangle in screen points, for placing windows beside it.
-    pub main_rect: Option<Rect>,
+    pub main: Option<MainPlace>,
+}
+
+/// Where the main window is, for placing windows beside it. Unknown on Wayland.
+#[derive(Debug, Clone, Copy)]
+pub struct MainPlace {
+    /// Its outer rectangle in screen points.
+    rect: Rect,
+    /// The size of the screen it is on.
+    screen: Option<Vec2>,
+}
+
+impl MainPlace {
+    pub fn read(ctx: &Context) -> Option<Self> {
+        ctx.input(|i| i.viewport().outer_rect.map(|rect| Self { rect, screen: i.viewport().monitor_size }))
+    }
 }
 
 /// Where a child window opens (WPF `WindowStartupLocation` / explicit Left/Top).
@@ -62,11 +76,19 @@ fn child_builder(title: &str, size: Vec2, icon: &Arc<IconData>, pos: Option<Pos2
     }
 }
 
-/// Where a window of `size` opens relative to the main window.
-fn place(placement: Placement, size: Vec2, main: Rect) -> Pos2 {
-    match placement {
-        Placement::CenterOwner => main.center() - size / 2.0,
-        Placement::RightOfOwner => Pos2::new(main.right() + 8.0, main.top()),
+/// Where a window of `size` opens relative to the main window. On X11 it is moved back until all of it
+/// is on the screen, as [`super::native::WindowMaintenance`] does on Windows. The size of a screen is
+/// known here but not where it starts, so that is only done for a main window on the first one.
+fn place(placement: Placement, size: Vec2, main: MainPlace) -> Pos2 {
+    let at = match placement {
+        Placement::CenterOwner => main.rect.center() - size / 2.0,
+        Placement::RightOfOwner => Pos2::new(main.rect.right() + 8.0, main.rect.top()),
+    };
+    match main.screen.map(|screen| Rect::from_min_size(Pos2::ZERO, screen)) {
+        Some(screen) if cfg!(not(windows)) && screen.contains_rect(main.rect) => {
+            at.min(screen.max - size).max(screen.min)
+        }
+        _ => at,
     }
 }
 
@@ -88,6 +110,17 @@ pub struct ChildChrome {
     /// See [`OPENING_FRAMES`].
     frames_drawn: u8,
     opening_size: Option<Vec2>,
+    /// The size [`ChildChrome::resize`] asked for, and for how many more frames it is the only one allowed.
+    held: Option<(Vec2, u8)>,
+    /// The Scale the window was last drawn at, and the size in points it is meant to have: larger than it
+    /// is when the screen has no room for it.
+    drawn: Option<(f32, Vec2)>,
+    /// The size the builder last named, which follows the text size, and whether the window is yet to.
+    built: Option<Vec2>,
+    rebuilt: bool,
+    minimum: Vec2,
+    /// The text in it is one size whatever the text size setting, so the window is as well.
+    fixed_text: bool,
 }
 
 /// How long a new window holds one fixed size on Linux. A tiling compositor decides at the moment a
@@ -96,9 +129,16 @@ pub struct ChildChrome {
 /// so the window is still resizable. Hyprland decides on the first buffer, which the first frame
 /// delivers; three leaves room for a frame or two more on a busy desktop.
 const OPENING_FRAMES: u8 = 3;
+/// How long [`ChildChrome::resize`] allows no size but its own on Linux, for the same compositor's sake: it
+/// ignores a window that asks to be resized, but not one that can only be one size.
+const FITTING_FRAMES: u8 = 3;
 const CHILD_TITLE_HEIGHT: f32 = if cfg!(target_os = "linux") { 30.0 } else { 0.0 };
 
 impl ChildChrome {
+    pub fn with_fixed_text() -> Self {
+        Self { fixed_text: true, ..Self::default() }
+    }
+
     /// The viewport builder: placed beside or over the main window when it opens, then left
     /// wherever the user puts it.
     pub fn builder(
@@ -107,19 +147,26 @@ impl ChildChrome {
         size: Vec2,
         icon: &Arc<IconData>,
         placement: Placement,
-        main: Option<Rect>,
+        main: Option<MainPlace>,
     ) -> ViewportBuilder {
         self.title = title.into();
-        let size = size * theme::text_factor();
+        let size = if self.fixed_text { size } else { size * theme::text_factor() };
         if self.placed.is_none() {
             self.placed = main.map(|m| place(placement, size, m));
         }
         let builder = child_builder(title, size, icon, self.placed);
         if self.opening() {
             self.opening_size = Some(size);
-            builder.with_min_inner_size(size).with_max_inner_size(size)
-        } else {
-            builder
+        }
+        // A new text size names a new size. egui passes that on, but on Linux it takes `resize` to be heard.
+        // A fitted window is left alone: it follows its content.
+        self.rebuilt |= self.built.replace(size).is_some_and(|built| built != size)
+            && cfg!(not(windows))
+            && !self.opening()
+            && self.fitted.is_none();
+        match self.only_size() {
+            Some(size) => builder.with_min_inner_size(size).with_max_inner_size(size),
+            None => builder,
         }
     }
 
@@ -129,12 +176,15 @@ impl ChildChrome {
         cfg!(not(windows)) && self.frames_drawn < OPENING_FRAMES
     }
 
+    /// The one size the window may have for now, while it opens or is being fitted.
+    fn only_size(&self) -> Option<Vec2> {
+        if self.opening() { self.opening_size } else { self.held.map(|(size, _)| size) }
+    }
+
     /// The minimum size to give the builder: `minimum`, once the window has finished opening.
-    pub fn min_size(&self, minimum: Vec2) -> Vec2 {
-        match self.opening_size {
-            Some(size) if self.opening() => size,
-            _ => minimum,
-        }
+    pub fn min_size(&mut self, minimum: Vec2) -> Vec2 {
+        self.minimum = minimum;
+        self.only_size().unwrap_or(minimum)
     }
 
     /// Call at the top of the viewport's ui callback. Returns true when the user closed it.
@@ -151,8 +201,33 @@ impl ChildChrome {
             // Nothing else is due to draw the frame that relaxes the limits.
             ctx.request_repaint();
         }
+        if let Some((size, frames)) = self.held {
+            self.held = (frames > 1).then_some((size, frames - 1));
+            // The builder names one size this frame; the limits below come back on the first without.
+            self.maximum_sent = None;
+            ctx.request_repaint();
+        }
         let maximum = maximum_size(ctx);
-        if !opening && self.maximum_sent != Some(maximum) {
+        if !opening {
+            let zoom = ctx.zoom_factor();
+            let now = self.held.map_or_else(|| ctx.content_rect().size(), |(size, _)| size);
+            let (before, mut meant) = self.drawn.unwrap_or((zoom, now));
+            let room = |size: Vec2| size.min(maximum).max(self.minimum);
+            // Scale is for the window as well as what is in it: the same size in points as before.
+            let mut changed = before != zoom;
+            if std::mem::take(&mut self.rebuilt) {
+                meant = self.built.unwrap_or(meant);
+                changed = true;
+            } else if !changed && (room(meant) - now).abs().max_elem() > 2.0 {
+                // Resized by hand, or fitted to its content.
+                meant = now;
+            }
+            self.drawn = Some((zoom, meant));
+            if changed {
+                self.resize(ctx, room(meant));
+            }
+        }
+        if !opening && self.held.is_none() && self.maximum_sent != Some(maximum) {
             ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(maximum));
             self.maximum_sent = Some(maximum);
         }
@@ -239,8 +314,20 @@ impl ChildChrome {
         let size = Vec2::new(size.x.round(), size.y.round() + CHILD_TITLE_HEIGHT).min(maximum_size(ctx));
         if self.fitted.is_none_or(|s| (s - size).length() > 1.0) {
             self.fitted = Some(size);
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+            self.resize(ctx, size);
         }
+    }
+
+    fn resize(&mut self, ctx: &Context, size: Vec2) {
+        if cfg!(not(windows)) {
+            self.held = Some((size, FITTING_FRAMES));
+            // The builder names the same limits from the next frame, but egui drops one it named before,
+            // even though `frame` has since replaced it.
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
+            ctx.request_repaint();
+        }
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
     }
 
     /// Is this viewport the focused window?
@@ -324,6 +411,32 @@ impl<T> Drop for Tap<T> {
     fn drop(&mut self) {
         if let (Some(id), Some(svc)) = (self.listener.take(), self.svc.upgrade()) {
             svc.remove_listener(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn main_at(x: f32, screen: Option<Vec2>) -> MainPlace {
+        MainPlace { rect: Rect::from_min_size(Pos2::new(x, 100.0), vec2(460.0, 700.0)), screen }
+    }
+
+    #[test]
+    fn a_window_with_no_room_beside_the_main_one_opens_on_the_screen_anyway() {
+        let (telemetry, screen) = (vec2(800.0, 900.0), Some(vec2(1920.0, 1080.0)));
+        let beside = |x, screen| place(Placement::RightOfOwner, telemetry, main_at(x, screen));
+        assert_eq!(beside(100.0, screen), Pos2::new(568.0, 100.0));
+        // Windows moves it back once it is open.
+        let fitted = if cfg!(windows) { 1196.0 } else { 1120.0 };
+        assert_eq!(beside(728.0, screen), Pos2::new(fitted, 100.0));
+        // On a second screen, or with none reported, there is nothing to judge by.
+        assert_eq!(beside(2000.0, screen), Pos2::new(2468.0, 100.0));
+        assert_eq!(beside(728.0, None), Pos2::new(1196.0, 100.0));
+        // A window larger than the screen keeps its title bar on it.
+        if cfg!(not(windows)) {
+            assert_eq!(place(Placement::CenterOwner, vec2(2000.0, 1200.0), main_at(728.0, screen)), Pos2::ZERO);
         }
     }
 }

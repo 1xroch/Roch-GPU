@@ -6,7 +6,7 @@ use super::fonts::{self, Family};
 use super::preferences::{self, COLOR_ROLES, Card, Colors, PANELS, Prefs, ThemeMode};
 use super::shared::Shared;
 use super::theme::{self, Palette};
-use super::windows::{ChildChrome, Placement};
+use super::windows::{ChildChrome, MainPlace, Placement};
 use eframe::egui::{self, Context, IconData, RichText, Ui, ViewportId, vec2};
 
 const NAV_WIDTH: f32 = 130.0;
@@ -42,17 +42,20 @@ pub struct SettingsWindow {
     sensor_filter: String,
     editing_dark: Option<bool>,
     hex: BTreeMap<String, String>,
+    /// The Scale being dragged to, until the slider is let go.
+    scale: Option<f32>,
 }
 impl Default for SettingsWindow {
     fn default() -> Self {
         Self {
-            chrome: ChildChrome::default(),
+            chrome: ChildChrome::with_fixed_text(),
             page: Page::Appearance,
             fonts: None,
             font_filter: String::new(),
             sensor_filter: String::new(),
             editing_dark: None,
             hex: BTreeMap::new(),
+            scale: None,
         }
     }
 }
@@ -69,7 +72,7 @@ impl SettingsWindow {
         prefs: &mut Prefs,
         shared: &Shared,
         icon: &Arc<IconData>,
-        main: Option<egui::Rect>,
+        main: Option<MainPlace>,
         catalog: &[(String, String)],
     ) -> bool {
         let dark = super::theme::pal(ctx).dark;
@@ -122,7 +125,7 @@ impl SettingsWindow {
                     for (page, name) in Page::ALL {
                         let selected = self.page == page;
                         let button = egui::Button::new(RichText::new(name).color(if selected {
-                            egui::Color32::WHITE
+                            palette.on_selected()
                         } else {
                             palette.text
                         }))
@@ -320,9 +323,16 @@ impl SettingsWindow {
 
     fn layout(&mut self, ui: &mut Ui, p: &mut Prefs) {
         section(ui, "Scale");
-        let mut scale = p.ui_scale * 100.0;
-        if ui.add(egui::Slider::new(&mut scale, 75.0..=200.0).step_by(5.0).fixed_decimals(0).suffix("%")).changed() {
-            p.ui_scale = scale / 100.0;
+        let mut scale = self.scale.unwrap_or(p.ui_scale) * 100.0;
+        let slider = ui.add(egui::Slider::new(&mut scale, 75.0..=200.0).step_by(5.0).fixed_decimals(0).suffix("%"));
+        if slider.changed() {
+            self.scale = Some(scale / 100.0);
+        }
+        // Taken up when the slider is let go: scaling the window mid-drag moves the slider under the pointer.
+        if !slider.dragged()
+            && let Some(scale) = self.scale.take()
+        {
+            p.ui_scale = scale;
         }
         hint(ui, "Everything at once: text, buttons, spacing and the window itself.");
         section(ui, "Row spacing");
@@ -402,7 +412,10 @@ impl SettingsWindow {
                         .map_or(card.sensor.as_str(), |(_, name)| name.as_str());
                     egui::ComboBox::from_id_salt("sensor").selected_text(selected).width(280.0).show_ui(ui, |ui| {
                         for (key, name) in catalog {
-                            ui.selectable_value(&mut card.sensor, key.clone(), name);
+                            if ui.selectable_value(&mut card.sensor, key.clone(), name).changed() {
+                                // The old title named the old sensor.
+                                card.label = name.rsplit_once(" / ").map_or(name.as_str(), |(_, own)| own).to_string();
+                            }
                         }
                     });
                     ui.add(egui::TextEdit::singleline(&mut card.label).hint_text("Card label"));
@@ -439,16 +452,26 @@ impl SettingsWindow {
         }
     }
     fn window(ui: &mut Ui, p: &mut Prefs) {
-        section(ui, "Position");
-        ui.checkbox(&mut p.remember_positions, "Remember where each window was");
-        ui.horizontal(|ui| {
-            hint(ui, &format!("{} saved", p.positions.len()));
-            if ui.add_enabled(!p.positions.is_empty(), egui::Button::new("Forget saved positions")).clicked() {
-                p.positions.clear();
-            }
-        });
+        // Off Windows no window's position is ever read, so there is none to remember.
+        if cfg!(windows) {
+            section(ui, "Position");
+            ui.checkbox(&mut p.remember_positions, "Remember where each window was");
+            ui.horizontal(|ui| {
+                hint(ui, &format!("{} saved", p.positions.len()));
+                if ui.add_enabled(!p.positions.is_empty(), egui::Button::new("Forget saved positions")).clicked() {
+                    p.positions.clear();
+                }
+            });
+        }
         section(ui, "On screen");
-        ui.checkbox(&mut p.always_on_top, "Keep the windows above other programs");
+        let can_stay_on_top = super::native::can_stay_on_top();
+        ui.add_enabled(
+            can_stay_on_top,
+            egui::Checkbox::new(&mut p.always_on_top, "Keep the windows above other programs"),
+        );
+        if !can_stay_on_top {
+            hint(ui, "Wayland leaves this to the desktop: set it with a window rule there.");
+        }
         // Wayland gives a client no way to set its own window's opacity; a slider that moves and does
         // nothing would be worse than none.
         if cfg!(windows) {

@@ -49,6 +49,9 @@ const NEAR_THERMAL_LIMIT_C: f64 = 20.0;
 /// the cap, because the reading is an average and the limit acts on short spikes too.
 const NEAR_POWER_LIMIT: f64 = 0.75;
 const BYTES_PER_MIB: f64 = (1024 * 1024) as f64;
+/// The highest voltage a rail in `gpu_metrics` is believed at. The SoC and memory rails of these cards
+/// run well under 1.5 V.
+const MAX_RAIL_MV: u16 = 2000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TempRole {
@@ -270,6 +273,19 @@ fn believable(value: f64, unit: &str) -> f64 {
     if out_of_range { f64::NAN } else { value }
 }
 
+/// A regulator temperature from `gpu_metrics`. A card dropping into or out of its idle state publishes
+/// samples with these fields at 0, which no regulator in a room is at: an idle RX 7900 XT beside 32 °C
+/// readings did, and one such sample stays in the minimum and the average until they are reset.
+fn regulator_c(value: Option<u16>) -> Option<f64> {
+    value.filter(|&v| v > 0).map(f64::from)
+}
+
+/// A rail voltage from `gpu_metrics`, for the same reason: the same samples carried 0 mV and 3198 mV
+/// for a SoC rail that idles at 700.
+fn rail_mv(value: Option<u16>) -> Option<f64> {
+    value.filter(|v| (1..=MAX_RAIL_MV).contains(v)).map(f64::from)
+}
+
 /// The window a memory clock limit may be set in: the driver's, without the part under the card's stock
 /// clock. See `set_memory_offset`.
 fn memory_window(driver: Range, stock: i32) -> Range {
@@ -465,17 +481,79 @@ impl AmdgpuBackend {
 
     fn write_zero_rpm(&mut self, gpu: usize, enabled: bool) -> Result<()> {
         let path = self.card(gpu)?.attr(ZERO_RPM_FILE);
+        self.restage_clocks(gpu, "")?;
         self.restage_fans(gpu, true, false)?;
         self.write(&path, if enabled { "1\n" } else { "0\n" })?;
-        self.write(&path, "c\n")
+        self.commit(gpu, &path)
     }
 
-    /// Stages the card's fan settings again, ahead of a commit. On RDNA 3 the driver sends the
-    /// firmware only the features edited since the last commit, and the firmware puts any feature it
-    /// is not sent back to stock: measured on an RX 7900 XT under kernel 7.2, a voltage offset commit
-    /// on its own stopped fans held at a fixed 50 %, and a fan curve commit on its own turned Zero
-    /// RPM back on. Writing the current values again marks them edited, so they ride along. Only
-    /// what differs from stock is staged: a curve the user set, and Zero RPM turned off.
+    /// Does the driver send this card's firmware only the features edited since the last commit? The
+    /// firmware puts every feature it is not sent back to stock, while the driver's files go on showing
+    /// the old value. Measured on an RX 7900 XT under kernel 7.2: a voltage offset commit on its own
+    /// stopped fans held at a fixed 50 %, a fan curve commit on its own turned Zero RPM back on, and
+    /// under load a fan curve commit let a core held at 2100 MHz run at 2250. So on RDNA 3 and later
+    /// every commit has to carry everything the user has set, which writing the current values again
+    /// does: it marks them edited, so they ride along. Only what differs from stock is staged.
+    fn commits_only_what_was_edited(card: &Card) -> bool {
+        Self::graphics_core_major(card).is_some_and(|major| major >= FIRMWARE_FANS_FROM_GC)
+    }
+
+    /// Stages the clocks and the voltage offset again, ahead of a commit (see
+    /// [`Self::commits_only_what_was_edited`]). To be called before the edit being made: `command` is
+    /// that edit, and its own control is left out.
+    fn restage_clocks(&mut self, gpu: usize, command: &str) -> Result<()> {
+        let card = self.card(gpu)?;
+        if !Self::commits_only_what_was_edited(card) {
+            return Ok(());
+        }
+        let path = card.attr(OD_FILE);
+        let Some(od) = Self::read_od_awake(card) else { return Ok(()) };
+        let stock = self.od_stock(gpu, &od);
+        let mut lines = Vec::new();
+        if od.core_is_absolute() {
+            if let Some(mhz) = od.sclk_min.filter(|&mhz| mhz != stock.sclk_min) {
+                lines.push(("s 0", mhz));
+            }
+            if let Some(mhz) = od.sclk_max.filter(|&mhz| mhz != stock.sclk_max) {
+                lines.push(("s 1", mhz));
+            }
+        } else if let Some(mhz) = od.sclk_offset.filter(|&mhz| od.core_is_offset() && mhz != 0) {
+            lines.push(("s", mhz));
+        }
+        // Only a raised memory clock: nothing under stock may reach the card (see set_memory_offset).
+        if let Some(mhz) = od.mclk_max.filter(|&mhz| od.can_set_memory() && mhz > stock.mclk_max) {
+            lines.push(("m 1", mhz));
+        }
+        if let Some(mv) = od.voltage_offset.filter(|&mv| od.can_set_voltage_offset() && mv != 0) {
+            lines.push(("vo", mv));
+        }
+        let editing = command.rsplit_once(' ').map_or("", |(control, _)| control);
+        for (control, value) in lines.into_iter().filter(|&(control, _)| control != editing) {
+            self.write(&path, &format!("{control} {value}\n"))?;
+        }
+        Ok(())
+    }
+
+    /// Sends what is staged. A power limit above stock is one more feature the commit has to carry,
+    /// and only writing the limit itself stages it.
+    fn commit(&mut self, gpu: usize, path: &Path) -> Result<()> {
+        self.restage_raised_power(gpu)?;
+        self.write(path, "c\n")
+    }
+
+    fn restage_raised_power(&mut self, gpu: usize) -> Result<()> {
+        let card = self.card(gpu)?;
+        if Self::commits_only_what_was_edited(card)
+            && let (Some(path), Some((_, _, default))) = (card.hw("power1_cap"), Self::power_limits_awake(card))
+            && let Some(cap) = read_i64(&path).filter(|&cap| cap > default)
+        {
+            self.write(&path, &format!("{cap}\n"))?;
+        }
+        Ok(())
+    }
+
+    /// Stages the card's fan settings again, ahead of a commit (see
+    /// [`Self::commits_only_what_was_edited`]): a curve the user set, and Zero RPM turned off.
     fn restage_fans(&mut self, gpu: usize, curve: bool, zero_rpm: bool) -> Result<()> {
         let card = self.card(gpu)?;
         let curve_table = curve
@@ -514,6 +592,8 @@ impl AmdgpuBackend {
                 // The driver commits a restore itself on current firmware; the second write is for the
                 // ones that wait to be told.
                 let path = card.attr(FAN_CURVE_FILE);
+                self.restage_clocks(gpu, "")?;
+                self.restage_raised_power(gpu)?;
                 self.write(&path, "r\n")?;
                 self.write(&path, "c\n")?;
                 // The restore's own commit does not carry Zero RPM, so the firmware may have put it
@@ -621,6 +701,7 @@ impl AmdgpuBackend {
         let card = self.card(gpu)?;
         let (path, level_path) = (card.attr(OD_FILE), card.attr(PERFORMANCE_LEVEL_FILE));
         let line = format!("{command}\n");
+        self.restage_clocks(gpu, command)?;
         if let Err(first) = self.write(&path, &line) {
             let level = read_text(&level_path);
             let retry = first.message.contains("refused") && level.as_deref().is_some_and(|l| l != "manual");
@@ -634,19 +715,27 @@ impl AmdgpuBackend {
             }
         }
         self.restage_fans(gpu, true, true)?;
-        self.write(&path, "c\n")
+        self.commit(gpu, &path)
     }
 
-    fn write_fan_curve(&mut self, gpu: usize, table: &FanCurveTable, speed_at: impl Fn(f64) -> f64) -> Result<()> {
+    /// `bends`: the temperatures at which `speed_at` changes slope, none for one duty throughout.
+    fn write_fan_curve(
+        &mut self,
+        gpu: usize,
+        table: &FanCurveTable,
+        speed_at: impl Fn(f64) -> f64,
+        bends: &[f64],
+    ) -> Result<()> {
         let (Some(temp), Some(speed)) = (table.temp_range, table.speed_range) else {
             bail!("This card does not allow changing its fan curve.");
         };
         let path = self.card(gpu)?.attr(FAN_CURVE_FILE);
-        for (i, t, s) in od::plan_fan_curve(speed_at, table.points.len(), temp, speed) {
+        self.restage_clocks(gpu, "")?;
+        for (i, t, s) in od::plan_fan_curve(speed_at, bends, table.points.len(), temp, speed) {
             self.write(&path, &format!("{i} {t} {s}\n"))?;
         }
         self.restage_fans(gpu, false, true)?;
-        self.write(&path, "c\n")
+        self.commit(gpu, &path)
     }
 
     fn describe_diagnostics(&self, gpu: usize, sb: &mut String) -> Result<()> {
@@ -909,11 +998,31 @@ impl GpuBackend for AmdgpuBackend {
         }
         let card = &mut self.cards[gpu];
 
+        // `gpu_metrics` always has the firmware send a fresh sample, some 650 µs on an RX 7900 XT, and
+        // the driver answers every other sensor from that same sample for the next millisecond or two.
+        // So it goes first and the sensors follow at once, with what the driver knows without asking
+        // left for last. In any other order they cost several transfers, and are not of one moment.
+        let metrics = card.read_metrics();
+
         let (mut edge, mut junction, mut memory, mut junction_limit) = (nan, nan, nan, nan);
         // No limit readable means no way to judge, and then the firmware's word stands.
         let (mut near_a_limit, mut limits_known, mut saw_edge) = (false, false, false);
-        for s in card.ensure_temp_sensors() {
-            let value = read_i64(&s.input).map_or(nan, |v| v as f64 / 1000.0);
+        let temperatures: Vec<f64> =
+            card.ensure_temp_sensors().iter().map(|s| read_i64(&s.input).map_or(nan, |v| v as f64 / 1000.0)).collect();
+        let core_clock = card.hw_scaled("freq1_input", 1e6);
+        let memory_clock = card.hw_scaled("freq2_input", 1e6);
+        let voltage = card.hw_scaled("in0_input", 1.0);
+        let watts = card.read_power_watts();
+        let duty = card.hw_scaled("pwm1", 255.0 / 100.0);
+        let rpm = card.hw_scaled("fan1_input", 1.0);
+        let gpu_load = read_i64(&card.attr("gpu_busy_percent"));
+        let memory_load = read_i64(&card.attr("mem_busy_percent"));
+        let dpm_clock = |file: &str| read_text(&card.attr(file)).and_then(|t| od::current_level_mhz(&t));
+        let fabric_clock = dpm_clock("pp_dpm_fclk");
+        let soc_clock = metrics.as_ref().and_then(|m| m.soc_clock_mhz).map(f64::from);
+        let soc_clock = soc_clock.or_else(|| dpm_clock("pp_dpm_socclk").map(f64::from));
+
+        for (s, &value) in card.ensure_temp_sensors().iter().zip(&temperatures) {
             let limit = read_i64(&s.crit).map_or(nan, |v| v as f64 / 1000.0);
             let has_limit = value.is_finite() && limit.is_finite();
             limits_known |= has_limit;
@@ -937,18 +1046,13 @@ impl GpuBackend for AmdgpuBackend {
         let junction = believable(junction, "°C");
         let junction_limit = believable(junction_limit, "°C");
 
-        let watts = card.read_power_watts();
         let cap_watts = card.hw_scaled("power1_cap", 1e6);
         let default_watts = card.power_default_uw().map_or(nan, |v| v as f64 / 1e6);
-        let duty = card.hw_scaled("pwm1", 255.0 / 100.0);
-        let rpm = card.hw_scaled("fan1_input", 1.0);
         let vram_used = read_i64(&card.attr("mem_info_vram_used"));
         let gtt_used = read_i64(&card.attr("mem_info_gtt_used"));
         let vram_usage = vram_used.zip(card.vram_total_bytes()).map(|(used, cap)| 100.0 * used as f64 / cap as f64);
         let gtt_usage = gtt_used.zip(card.gtt_total_bytes()).map(|(used, cap)| 100.0 * used as f64 / cap as f64);
-        let dpm_clock = |file: &str| read_text(&card.attr(file)).and_then(|t| od::current_level_mhz(&t));
 
-        let metrics = card.read_metrics();
         let has_metrics = metrics.is_some();
         let m = metrics.unwrap_or_default();
         let mut extra = Vec::new();
@@ -958,17 +1062,17 @@ impl GpuBackend for AmdgpuBackend {
             }
         };
         let from = |v: Option<u16>| v.map(f64::from);
-        sensor("vr_gfx", "Core VRM", "°C", from(m.vr_gfx_c));
-        sensor("vr_mem", "Memory VRM", "°C", from(m.vr_mem_c));
-        sensor("vr_soc", "SoC VRM", "°C", from(m.vr_soc_c));
+        sensor("vr_gfx", "Core VRM", "°C", regulator_c(m.vr_gfx_c));
+        sensor("vr_mem", "Memory VRM", "°C", regulator_c(m.vr_mem_c));
+        sensor("vr_soc", "SoC VRM", "°C", regulator_c(m.vr_soc_c));
         sensor(
             "hotspot_headroom",
             "Hot spot headroom",
             "°C",
             (junction.is_finite() && junction_limit > 0.0).then(|| (junction_limit - junction).max(0.0)),
         );
-        sensor("v_soc", "SoC voltage", "mV", from(m.voltage_soc_mv));
-        sensor("v_mem", "Memory voltage", "mV", from(m.voltage_mem_mv));
+        sensor("v_soc", "SoC voltage", "mV", rail_mv(m.voltage_soc_mv));
+        sensor("v_mem", "Memory voltage", "mV", rail_mv(m.voltage_mem_mv));
         sensor("vclk0", "VCN clock 1", "MHz", from(m.vclk0_mhz));
         sensor("dclk0", "VCN decode clock 1", "MHz", from(m.dclk0_mhz));
         sensor("vclk1", "VCN clock 2", "MHz", from(m.vclk1_mhz));
@@ -982,23 +1086,19 @@ impl GpuBackend for AmdgpuBackend {
         sensor("gtt_usage", "Shared GPU memory occupancy", "%", gtt_usage);
 
         Ok(GpuTelemetry {
-            core_clock_mhz: believable(card.hw_scaled("freq1_input", 1e6), "MHz"),
-            memory_clock_mhz: believable(card.hw_scaled("freq2_input", 1e6) * f64::from(card.memory_scale), "MHz"),
-            fabric_clock_mhz: dpm_clock("pp_dpm_fclk").map_or(nan, f64::from),
-            soc_clock_mhz: m
-                .soc_clock_mhz
-                .map(f64::from)
-                .or_else(|| dpm_clock("pp_dpm_socclk").map(f64::from))
-                .unwrap_or(nan),
+            core_clock_mhz: believable(core_clock, "MHz"),
+            memory_clock_mhz: believable(memory_clock * f64::from(card.memory_scale), "MHz"),
+            fabric_clock_mhz: fabric_clock.map_or(nan, f64::from),
+            soc_clock_mhz: soc_clock.unwrap_or(nan),
             temperature_c: believable(edge, "°C"),
             hot_spot_c: junction,
             memory_temperature_c: believable(memory, "°C"),
-            voltage_mv: believable(card.hw_scaled("in0_input", 1.0), "mV"),
+            voltage_mv: believable(voltage, "mV"),
             power_watts: believable(watts, "W"),
             // Against the default cap, so it reads as the % of TDP the column is named for.
             power_percent: if default_watts > 0.0 { believable(watts, "W") / default_watts * 100.0 } else { nan },
-            gpu_load_percent: read_i64(&card.attr("gpu_busy_percent")).map_or(nan, |v| believable(v as f64, "%")),
-            memory_load_percent: read_i64(&card.attr("mem_busy_percent")).map_or(nan, |v| believable(v as f64, "%")),
+            gpu_load_percent: gpu_load.map_or(nan, |v| believable(v as f64, "%")),
+            memory_load_percent: memory_load.map_or(nan, |v| believable(v as f64, "%")),
             memory_used_mb: vram_used.map_or(nan, |b| b as f64 / BYTES_PER_MIB),
             fan_percent: believable(duty, "%"),
             fan_rpm: believable(rpm, "RPM"),
@@ -1148,8 +1248,14 @@ impl GpuBackend for AmdgpuBackend {
             bail!("This card does not expose a power limit.");
         };
         let target = power_cap_uw(percent, min, max, default);
-        if read_i64(&path) == Some(target) {
+        let now = read_i64(&path);
+        if now == Some(target) {
             return Ok(());
+        }
+        // To or from a limit above stock, the driver sends the overdrive table along with it.
+        if target > default || now.is_some_and(|cap| cap > default) {
+            self.restage_clocks(gpu, "")?;
+            self.restage_fans(gpu, true, true)?;
         }
         self.write(&path, &format!("{target}\n"))
     }
@@ -1213,7 +1319,7 @@ impl GpuBackend for AmdgpuBackend {
             FanControl::Curve(table) => {
                 let Some(speed) = table.speed_range else { bail!("This card does not allow changing its fan curve.") };
                 let duty = f64::from(speed.clamp(percent));
-                self.write_fan_curve(gpu, &table, |_| duty)
+                self.write_fan_curve(gpu, &table, |_| duty, &[])
             }
             FanControl::Pwm => {
                 let (Some(enable), Some(pwm)) = (card.hw("pwm1_enable"), card.hw("pwm1")) else {
@@ -1234,7 +1340,8 @@ impl GpuBackend for AmdgpuBackend {
         let FanControl::Curve(table) = Self::fan_control_awake(self.card(gpu)?) else {
             bail!("This card has no hardware fan curve.");
         };
-        self.write_fan_curve(gpu, &table, |t| curve.evaluate(t))
+        let bends: Vec<f64> = curve.points.iter().map(|p| p.temperature_c).collect();
+        self.write_fan_curve(gpu, &table, |t| curve.evaluate(t), &bends)
     }
 
     fn set_fan_auto(&mut self, gpu: usize) -> Result<()> {

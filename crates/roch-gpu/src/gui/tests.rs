@@ -542,6 +542,25 @@ fn xoc_levers_arm_and_disarm_one_at_a_time() {
 }
 
 #[test]
+fn the_applied_summary_does_not_call_a_raised_rail_stock() {
+    let f = fixture();
+    let mut vm = vm(&f);
+    vm.apply();
+    vm.run_jobs_inline();
+    assert!(vm.applied_summary().contains("voltage stock ·"), "{}", vm.applied_summary());
+    let raised = vm.stock_nvvdd_max_mv() + 25;
+    vm.set(Field::VoltageRailMax, raised);
+    vm.toggle_lever(XocLever::NVVDD);
+    vm.run_jobs_inline();
+    let summary = vm.applied_summary().to_string();
+    assert!(!summary.contains("stock") && summary.contains("NVVDD"), "{summary}");
+    assert!(summary.contains(&format!("{raised} mV")), "{summary}");
+    vm.toggle_lever(XocLever::NVVDD);
+    vm.run_jobs_inline();
+    assert!(vm.applied_summary().contains("voltage stock ·"), "{}", vm.applied_summary());
+}
+
+#[test]
 fn reset_loads_stock_and_disarms() {
     let f = fixture();
     let mut vm = vm(&f);
@@ -622,7 +641,7 @@ fn identity_lines_and_limiter_text() {
     assert!(vm.driver_line().starts_with("Driver: "));
     assert!(vm.bios_line().starts_with("vBIOS: "));
     assert!(vm.device_display_name().ends_with("GB)"), "{}", vm.device_display_name());
-    assert_eq!(vm.limit_reason_text(), "Limiter — open the monitor to sample");
+    assert_eq!(vm.limit_reason_text(), "Limiter — open Telemetry to sample");
     assert!(!vm.limit_is_active());
     let t = roch_core::GpuTelemetry { limit_reason: "Power".into(), ..Default::default() };
     vm.set_telemetry(Some(t));
@@ -788,7 +807,7 @@ fn soft_temp_applies_shows_live_state_and_saves_in_slots() {
     let s = f.shared.service.soft_thermal_status();
     assert!(s.enabled && s.limit_c == 70 && !s.active, "{s:?}");
     assert!(vm.applied_summary().contains("temp 70°C (software)"), "{}", vm.applied_summary());
-    assert_eq!(vm.limit_reason_text(), "Limiter — open the monitor to sample");
+    assert_eq!(vm.limit_reason_text(), "Limiter — open Telemetry to sample");
 
     // The card passes the limit: the limiter line says what is holding it, even with no sample.
     hot(&f);
@@ -1178,4 +1197,51 @@ fn rtx50_slot_summary_omits_zero_hardware_temp_limit() {
     let summary = &vm.slots()[0].summary;
     assert!(summary.contains("soft temp 75 °C"), "{summary}");
     assert!(!summary.contains("temp 0"), "must not display a bogus 0 °C hardware temp limit: {summary}");
+}
+
+/// Two cards of one model keep their own last profile, and a Reset forgets it: the lit slot is the one
+/// the card is running. By name alone the second card lit up with what only the first was given.
+#[test]
+fn twins_remember_their_own_profile_and_a_reset_forgets_it() {
+    let f = twin_fixture(["MSI", "MSI"]);
+    let lit = |vm: &MainViewModel| vm.slots().iter().find(|s| s.is_active).map(|s| s.number);
+    let mut vm = vm(&f);
+    vm.set(Field::CoreOffset, 60);
+    vm.set_save_armed(true);
+    vm.on_slot_clicked(2);
+    vm.on_slot_clicked(2);
+    vm.run_jobs_inline();
+    assert_eq!(lit(&vm), Some(2));
+
+    vm.switch_gpu(1).unwrap();
+    assert_eq!(lit(&vm), None, "nothing was applied to the second card");
+    vm.switch_gpu(0).unwrap();
+    assert_eq!(lit(&vm), Some(2), "the first card's is still known");
+
+    vm.reset();
+    vm.run_jobs_inline();
+    assert_eq!((lit(&vm), vm.selected_profile()), (None, None));
+    assert!(vm.slots()[1].occupied, "the profile itself stays");
+    assert_eq!(lit(&MainViewModel::new(f.shared.clone())), None, "nor does the next launch light it");
+
+    // An entry both cards shared, written before they were told apart, still counts until one is applied.
+    let name = vm.device.name.clone();
+    f.shared.settings().last_profile_by_gpu.insert(name.clone(), "Slot 2".into());
+    let mut vm = MainViewModel::new(f.shared.clone());
+    assert_eq!(lit(&vm), Some(2));
+    vm.on_slot_clicked(2);
+    vm.run_jobs_inline();
+    assert!(!f.shared.settings().last_profile_by_gpu.contains_key(&name));
+    vm.switch_gpu(1).unwrap();
+    assert_eq!(lit(&vm), None);
+}
+
+#[test]
+fn a_pci_address_names_its_bus_as_it_is_written() {
+    let bus = |bus_id: &str, pci_bus| {
+        super::view_model::short_bus(&roch_core::GpuDevice { bus_id: bus_id.into(), pci_bus, ..Default::default() })
+    };
+    assert_eq!(bus("0000:19:00.0", Some(0x19)).as_deref(), Some("bus 19"));
+    assert_eq!(bus("PCI bus 25, slot 0", Some(25)).as_deref(), Some("bus 25"));
+    assert_eq!(bus("somewhere", None).as_deref(), Some("somewhere"));
 }

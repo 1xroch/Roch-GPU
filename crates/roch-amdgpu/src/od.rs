@@ -223,20 +223,65 @@ pub fn current_level_mhz(text: &str) -> Option<i32> {
     number(line.split_whitespace().nth(1)?)
 }
 
-/// `count` anchor points: temperatures spread evenly across the window, each taking its speed from
-/// `speed_at`. Temperatures stay strictly rising and speeds never fall, since the firmware runs a
-/// straight line between neighbours and a falling one has no meaning to it.
+/// The temperatures to anchor a curve at: both ends of the window, so the firmware never has to guess
+/// past them, and between them the curve's own bends. With more bends than room, the ones that would be
+/// missed most, by the straight lines the firmware draws without them. With fewer, the rest are spread
+/// over the widest gaps, where they lie on a line that is there anyway.
+fn anchor_temperatures(speed_at: &impl Fn(f64) -> f64, bends: &[f64], count: usize, temp: Range) -> Vec<i32> {
+    let mut anchors = vec![temp.min, temp.max];
+    let mut bends: Vec<i32> =
+        bends.iter().map(|b| b.round() as i32).filter(|b| *b > temp.min && *b < temp.max).collect();
+    bends.sort_unstable();
+    bends.dedup();
+    while anchors.len() < count {
+        let line_misses_by = |t: i32| {
+            let after = anchors.partition_point(|a| *a < t);
+            let (lo, hi) = (anchors[after - 1], anchors[after]);
+            let (at_lo, at_hi) = (speed_at(f64::from(lo)), speed_at(f64::from(hi)));
+            let line = at_lo + (at_hi - at_lo) * f64::from(t - lo) / f64::from(hi - lo);
+            (speed_at(f64::from(t)) - line).abs()
+        };
+        let next = bends
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| line_misses_by(*a).total_cmp(&line_misses_by(*b)));
+        let next = match next {
+            Some((i, _)) => bends.remove(i),
+            None => {
+                let widest = anchors.windows(2).max_by_key(|w| w[1] - w[0]).map(|w| (w[0], w[1]));
+                match widest {
+                    Some((lo, hi)) if hi - lo > 1 => lo + (hi - lo) / 2,
+                    _ => break, // a window with no room for another
+                }
+            }
+        };
+        anchors.insert(anchors.partition_point(|a| *a < next), next);
+    }
+    anchors
+}
+
+/// `count` anchor points, each taking its speed from `speed_at`: at the curve's `bends` (see
+/// [`anchor_temperatures`]), or spread evenly across the window for a duty with none. Temperatures stay
+/// strictly rising and speeds never fall, since the firmware runs a straight line between neighbours and
+/// a falling one has no meaning to it.
+///
+/// Spread evenly whatever the curve, the default one's 100 % from 90 °C came out as 91 % there, and a
+/// steep step could be tens of percent off.
 pub fn plan_fan_curve(
     speed_at: impl Fn(f64) -> f64,
+    bends: &[f64],
     count: usize,
     temp: Range,
     speed: Range,
 ) -> Vec<(usize, i32, i32)> {
     let mut points = Vec::with_capacity(count);
     let steps = count.saturating_sub(1).max(1) as i32;
+    let anchors = if bends.is_empty() { Vec::new() } else { anchor_temperatures(&speed_at, bends, count, temp) };
     let (mut last_temp, mut last_speed) = (i32::MIN, speed.min);
     for i in 0..count {
-        let spread = temp.min + (temp.max - temp.min) * i as i32 / steps;
+        let even = temp.min + (temp.max - temp.min) * i as i32 / steps;
+        let spread = if anchors.len() == count { anchors[i] } else { even };
         // Rising is the firmware's rule and the window is the driver's; if they ever conflict, the
         // window wins, because the driver refuses the whole write otherwise.
         let t = temp.clamp(spread.max(last_temp.saturating_add(1)));
@@ -372,28 +417,52 @@ mod tests {
     #[test]
     fn a_planned_curve_is_spread_rising_and_inside_the_windows() {
         let (temp, speed) = (Range { min: 25, max: 100 }, Range { min: 23, max: 100 });
-        let plan = plan_fan_curve(|c| c, 5, temp, speed);
+        let plan = plan_fan_curve(|c| c, &[], 5, temp, speed);
         assert_eq!(plan, vec![(0, 25, 25), (1, 43, 43), (2, 62, 62), (3, 81, 81), (4, 100, 100)]);
         // A duty under the floor is raised to it, and a falling curve is held level.
-        let plan = plan_fan_curve(|c| 120.0 - c, 5, temp, speed);
+        let plan = plan_fan_curve(|c| 120.0 - c, &[], 5, temp, speed);
         assert!(plan.iter().all(|&(_, _, s)| s == 95), "{plan:?}");
-        assert_eq!(plan_fan_curve(|_| 0.0, 5, temp, speed).last(), Some(&(4, 100, 23)));
+        assert_eq!(plan_fan_curve(|_| 0.0, &[], 5, temp, speed).last(), Some(&(4, 100, 23)));
         // A window too narrow for five rising points stays in the window.
-        let plan = plan_fan_curve(|_| 50.0, 5, Range { min: 30, max: 32 }, speed);
+        let plan = plan_fan_curve(|_| 50.0, &[], 5, Range { min: 30, max: 32 }, speed);
         assert!(plan.iter().all(|&(_, t, _)| (30..=32).contains(&t)), "{plan:?}");
+        let plan = plan_fan_curve(|_| 50.0, &[31.0], 5, Range { min: 30, max: 32 }, speed);
+        assert!(plan.iter().all(|&(_, t, _)| (30..=32).contains(&t)) && plan.len() == 5, "{plan:?}");
     }
 
+    /// What the card is told follows the curve as drawn: exactly where its bends fit, and within a few
+    /// percent where there are more than it has points for.
     #[test]
-    fn the_curve_a_real_card_was_given() {
-        // Read back from an RX 7900 XT after this plan: 25C 20%, 43C 30%, 62C 50%, 81C 82%, 100C 100%.
-        let curve = roch_core::FanCurve::with_points(vec![
-            roch_core::FanPoint::new(30.0, 20.0),
-            roch_core::FanPoint::new(50.0, 35.0),
-            roch_core::FanPoint::new(70.0, 60.0),
-            roch_core::FanPoint::new(90.0, 100.0),
-        ]);
-        let plan = plan_fan_curve(|t| curve.evaluate(t), 5, Range { min: 25, max: 100 }, Range { min: 15, max: 100 });
-        assert_eq!(plan, vec![(0, 25, 20), (1, 43, 30), (2, 62, 50), (3, 81, 82), (4, 100, 100)]);
+    fn a_planned_curve_keeps_its_bends() {
+        let (temp, speed) = (Range { min: 25, max: 100 }, Range { min: 15, max: 100 });
+        let curve = |points: &[(f64, f64)]| {
+            roch_core::FanCurve::with_points(points.iter().map(|&(t, s)| roch_core::FanPoint::new(t, s)).collect())
+        };
+        let plan = |c: &roch_core::FanCurve| {
+            let bends: Vec<f64> = c.points.iter().map(|p| p.temperature_c).collect();
+            plan_fan_curve(|t| c.evaluate(t), &bends, 5, temp, speed)
+        };
+        let worst = |c: &roch_core::FanCurve, plan: &[(usize, i32, i32)]| {
+            let card = curve(&plan.iter().map(|&(_, t, s)| (f64::from(t), f64::from(s))).collect::<Vec<_>>());
+            (25..=100).map(|t| (card.evaluate(f64::from(t)) - c.evaluate(f64::from(t))).abs()).fold(0.0, f64::max)
+        };
+
+        // Three bends fit between the ends, so a sudden step arrives as drawn.
+        let step = curve(&[(40.0, 20.0), (60.0, 30.0), (65.0, 100.0)]);
+        assert_eq!(plan(&step), vec![(0, 25, 20), (1, 40, 20), (2, 60, 30), (3, 65, 100), (4, 100, 100)]);
+        // Two leave a point over, which goes where it changes nothing.
+        let two = curve(&[(40.0, 20.0), (80.0, 100.0)]);
+        assert_eq!(plan(&two), vec![(0, 25, 20), (1, 40, 20), (2, 60, 60), (3, 80, 100), (4, 100, 100)]);
+        // The curve the window opens with has six.
+        let default = roch_core::FanCurve::default();
+        assert_eq!(plan(&default), vec![(0, 25, 30), (1, 50, 40), (2, 80, 90), (3, 90, 100), (4, 100, 100)]);
+        assert!(worst(&default, &plan(&default)) < 4.0, "{}", worst(&default, &plan(&default)));
+        // Read back from the card and sent again, it stays put.
+        let back = curve(&[(25.0, 30.0), (50.0, 40.0), (80.0, 90.0), (90.0, 100.0), (100.0, 100.0)]);
+        assert_eq!(plan(&back), plan(&default));
+        // Points outside the window are only what the curve is worth at its edge.
+        let wide = curve(&[(0.0, 10.0), (20.0, 20.0), (110.0, 100.0)]);
+        assert_eq!((plan(&wide)[0], plan(&wide)[4]), ((0, 25, 24), (4, 100, 91)));
     }
 
     #[test]
