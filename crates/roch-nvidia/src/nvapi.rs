@@ -304,9 +304,17 @@ struct Lib {
 
 static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
 
+/// The driver's NVAPI. The Linux one answers the same interface ids with the same structs, but not
+/// all of them: what it leaves out reads as "not exported", as on an old Windows driver.
+pub const LIBRARY: &str = if cfg!(target_os = "linux") { "libnvidia-api.so.1" } else { "nvapi64.dll" };
+
 fn lib() -> Result<&'static Lib, String> {
     LIB.get_or_init(|| {
-        let lib = roch_core::native::load_system32("nvapi64.dll").map_err(|e| e.message)?;
+        #[cfg(target_os = "linux")]
+        let lib = roch_core::native::load_driver_library(LIBRARY);
+        #[cfg(not(target_os = "linux"))]
+        let lib = roch_core::native::load_system32(LIBRARY);
+        let lib = lib.map_err(|e| e.message)?;
         // SAFETY: nvapi_QueryInterface is `void* __cdecl nvapi_QueryInterface(unsigned int)`.
         let query = unsafe { roch_core::native::symbol::<QueryInterfaceFn>(&lib, "nvapi_QueryInterface") }
             .map_err(|e| e.message)?;
@@ -316,7 +324,7 @@ fn lib() -> Result<&'static Lib, String> {
     .map_err(|e| e.clone())
 }
 
-/// True once nvapi64.dll is loaded (loading it on first call).
+/// Whether the driver's NVAPI is loaded (loading it on first call).
 pub fn library_loaded() -> Result<(), String> {
     lib().map(|_| ())
 }

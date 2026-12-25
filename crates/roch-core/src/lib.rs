@@ -9,7 +9,7 @@ pub mod native;
 pub mod services;
 pub mod util;
 
-pub use backend::GpuBackend;
+pub use backend::{GpuBackend, Permission};
 pub use models::*;
 
 use std::fmt;

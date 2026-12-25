@@ -22,21 +22,43 @@ pub type Maker = fn() -> Box<dyn GpuBackend>;
 
 /// NVIDIA first, then AMD, then Intel — the C# order.
 #[cfg(windows)]
-pub const VENDORS: [Maker; 3] = [
-    || Box::new(roch_nvidia::NvidiaBackend::new()),
-    || Box::new(roch_amd::AmdBackend::new()),
-    || Box::new(roch_intel::IntelBackend::new()),
-];
+fn vendors() -> [Maker; 3] {
+    [
+        || Box::new(roch_nvidia::NvidiaBackend::new()),
+        || Box::new(roch_amd::AmdBackend::new()),
+        || Box::new(roch_intel::IntelBackend::new()),
+    ]
+}
 
-/// The vendor DLLs the Windows backends are built on do not exist here. The kernel's amdgpu driver
-/// is the Linux interface; it names any other vendor's card when none of its own is found.
+/// Picks the vendor on a Linux machine with cards from both: `nvidia` or `amd`.
+pub const VENDOR_VARIABLE: &str = "ROCHGPU_VENDOR";
+
+/// The kernel's amdgpu driver, which also names any other vendor's card when none of its own is found,
+/// and NVIDIA's own libraries, which its Linux driver ships too. One of them runs the window.
 #[cfg(target_os = "linux")]
-pub const VENDORS: [Maker; 1] = [|| Box::new(roch_amdgpu::AmdgpuBackend::new())];
+fn vendors() -> [Maker; 2] {
+    let (nvidia, amd): (Maker, Maker) =
+        (|| Box::new(crate::nvidia_linux::LinuxNvidia::new()), || Box::new(roch_amdgpu::AmdgpuBackend::new()));
+    let radeon = roch_amdgpu::sysfs::has_radeon_card(std::path::Path::new("/sys/class/drm"));
+    if amd_first(std::env::var(VENDOR_VARIABLE).ok().as_deref(), radeon) { [amd, nvidia] } else { [nvidia, amd] }
+}
+
+/// A Radeon card comes first, as it was the only one here before NVIDIA cards were, and a profile or a
+/// script made for it must not land on the other. The Radeon inside a Ryzen beside an NVIDIA card does
+/// not: there is nothing on it to tune.
+#[cfg(target_os = "linux")]
+fn amd_first(asked: Option<&str>, radeon_card: bool) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("amd") => true,
+        Some("nvidia") => false,
+        _ => radeon_card,
+    }
+}
 
 /// Initialise the first vendor backend that works. On failure the error lists every attempt.
 /// On success the attempts that failed before it are returned alongside.
 pub fn create_and_initialize() -> Result<(Box<dyn GpuBackend>, Vec<Attempt>)> {
-    create_from(&VENDORS)
+    create_from(&vendors())
 }
 
 /// The word after `--mock` that picks the simulated RTX 50: a card whose driver offers no
@@ -169,6 +191,16 @@ mod tests {
             err.message,
             "No supported GPU found. Tried:\n  A: no dll\n  B: initialised but reported no GPUs\n  unknown: the backend panicked"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_radeon_card_keeps_its_place_unless_told_otherwise() {
+        assert!(amd_first(None, true));
+        assert!(!amd_first(None, false), "only the Radeon inside a Ryzen");
+        assert!(!amd_first(Some("NVIDIA"), true));
+        assert!(amd_first(Some(" amd "), false));
+        assert!(amd_first(Some("other"), true), "a word it does not know changes nothing");
     }
 
     #[test]

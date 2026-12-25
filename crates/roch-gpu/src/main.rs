@@ -18,6 +18,8 @@ mod elevation;
 mod gui;
 #[cfg(target_os = "linux")]
 mod linux_setup;
+#[cfg(target_os = "linux")]
+mod nvidia_linux;
 mod single_instance;
 mod trace;
 
@@ -34,6 +36,12 @@ fn main() {
 }
 
 fn entry(args: &[String]) -> i32 {
+    // Before anything else: the root half of the window, whose output is the protocol.
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == nvidia_linux::HELPER_ARG {
+        return nvidia_linux::helper::serve();
+    }
+
     if wants_command_line(args) {
         let _console = console::attach_to_output(); // restores the code page on the way out
         crate::trace!("cli: console attached");

@@ -118,6 +118,12 @@ pub fn owned_files(device_dir: &Path) -> Vec<std::path::PathBuf> {
     files
 }
 
+/// Whether there is a Radeon card, as opposed to the graphics inside a processor, which has no power
+/// limit of its own.
+pub fn has_radeon_card(root: &Path) -> bool {
+    amdgpu_device_dirs(root).iter().any(|d| owned_files(d).iter().any(|f| f.ends_with("power1_cap")))
+}
+
 /// A refused write, in terms of what the person can do about it.
 pub fn write_error(path: &Path, value: &str, error: &io::Error) -> GpuError {
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

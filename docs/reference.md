@@ -114,6 +114,7 @@ info                          what was detected, and every limit the driver repo
 monitor [--interval 1000]     live telemetry until Ctrl+C
 apply --core 120 --mem 800 --power 110 --fan 60
 apply --volt 25 --uv -100     voltage boost %, and an undervolt in mV under the ceiling
+apply --uv 0                  take the undervolt off again
 apply --nvvdd 1100 --msvdd 1050 --xbar 30 --sys 45 --video 30
 apply --nvvdd-ocp 280 --msvdd-ocp 110      OCP current limits, in whole amps
 apply --clock-min 1500 --clock-max 1800    pin the graphics clock

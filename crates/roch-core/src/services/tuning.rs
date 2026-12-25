@@ -621,33 +621,23 @@ struct Attempts {
     errors: Vec<String>,
     logs: Vec<String>,
     dash: &'static str,
-    silent: bool,
 }
 
 impl Attempts {
     fn new(dash: &'static str) -> Self {
-        Self { errors: Vec::new(), logs: Vec::new(), dash, silent: false }
-    }
-
-    /// Reset's variant: failures are swallowed and nothing is logged.
-    fn silent() -> Self {
-        Self { silent: true, ..Self::new("-") }
+        Self { errors: Vec::new(), logs: Vec::new(), dash }
     }
 
     /// Returns whether the write succeeded.
     fn run(&mut self, what: &str, r: Result<()>) -> bool {
         match r {
             Ok(()) => {
-                if !self.silent {
-                    self.logs.push(format!("{what}: ok"));
-                }
+                self.logs.push(format!("{what}: ok"));
                 true
             }
             Err(e) => {
-                if !self.silent {
-                    self.errors.push(format!("{what}: {}", e.message));
-                    self.logs.push(format!("{what}: FAILED {} {}", self.dash, e.message));
-                }
+                self.errors.push(format!("{what}: {}", e.message));
+                self.logs.push(format!("{what}: FAILED {} {}", self.dash, e.message));
                 false
             }
         }
@@ -1553,6 +1543,7 @@ impl TuningService {
 
     /// Curve-editor cap changes share the driver lock with full-profile writes.
     pub fn set_voltage_lock(&self, target_mv: i32) -> Result<()> {
+        self.allow_changes()?;
         let mut guard = lock(&self.inner.driver);
         let drv = &mut *guard;
         let gpu = self.gpu();
@@ -1744,9 +1735,19 @@ impl TuningService {
 
     // ------------------------------------------------------------------ apply
 
+    /// Ask for the right to change the card, where that is something to ask for. Before any lock: the
+    /// window takes them every frame, and a password prompt can stay up for minutes.
+    pub fn allow_changes(&self) -> Result<()> {
+        let permission = lock(&self.inner.driver).backend.permission();
+        permission.map_or(Ok(()), |ask| ask())
+    }
+
     /// Apply every setting in the profile. Returns the per-setting failures plus `Note:` messages
     /// (empty, or only notes, on success — see [`crate::only_notes`]).
     pub fn apply(&self, profile: &TuningProfile) -> Vec<String> {
+        if let Err(e) = self.allow_changes() {
+            return vec![e.message];
+        }
         let mut guard = lock(&self.inner.driver);
         let drv = &mut *guard;
         let gpu = self.gpu();
@@ -1872,11 +1873,18 @@ impl TuningService {
         }
         // Armed rails take their explicit targets after boost. Disabled rails that were never armed
         // are not touched, so the driver-owned, card-specific baseline remains visible.
-        let which = if caps.voltage_style == VoltageControlStyle::Percent {
-            XocLever::ALL & !XocLever::CLOCK_RANGE
-        } else {
-            XocLever::ALL
+        //
+        // The clock range waits for the end where a later write would undo it. On Intel the offsets
+        // may touch the same policy. On NVIDIA the range and the voltage cap are one driver lock, and
+        // releasing the cap (no cap in this profile) releases the range with it: on an RTX 5070 Ti a
+        // 210..1500 MHz range ran at 2910 MHz, with the apply reporting success. With a cap in the
+        // profile the range stays here, before it: the cap replaces it, and the note above says so.
+        let range_last = match caps.voltage_style {
+            VoltageControlStyle::Percent => true,
+            VoltageControlStyle::Absolute => lock_mv == 0,
+            _ => false,
         };
+        let which = if range_last { XocLever::ALL & !XocLever::CLOCK_RANGE } else { XocLever::ALL };
         write_xoc(drv.backend.as_mut(), gpu, st, &p, &mut a, which, false);
 
         // The undervolt is enforced by the voltage lock, independent of the p-state clock offset,
@@ -1941,8 +1949,7 @@ impl TuningService {
             st.manual_curve_active = false;
         }
 
-        // Intel frequency limits go after offset writes, which may touch the same policy.
-        if caps.voltage_style == VoltageControlStyle::Percent && caps.can_lock_clocks {
+        if range_last && caps.can_lock_clocks {
             write_xoc(drv.backend.as_mut(), gpu, st, &p, &mut a, XocLever::CLOCK_RANGE, false);
         }
         st.applied = Some(p.clone());
@@ -2064,6 +2071,9 @@ impl TuningService {
     /// Arm or disarm one lever and write it now, leaving every other lever and all the ungated
     /// settings alone. The profile supplies the value to arm with; disarming ignores it.
     pub fn set_xoc_lever(&self, profile: &TuningProfile, lever: XocLever, on: bool) -> Vec<String> {
+        if let Err(e) = self.allow_changes() {
+            return vec![e.message];
+        }
         let mut guard = lock(&self.inner.driver);
         let drv = &mut *guard;
         let gpu = self.gpu();
@@ -2189,6 +2199,8 @@ impl TuningService {
 
     /// Restore every tunable to the driver's defaults, every gated lever included.
     pub fn reset_to_defaults(&self) -> Result<()> {
+        self.allow_changes()?;
+        let not_restored;
         {
             let mut guard = lock(&self.inner.driver);
             let drv = &mut *guard;
@@ -2208,13 +2220,18 @@ impl TuningService {
             // hand is how the SYS and video offsets came to survive a Reset. A disarmed write_xoc
             // puts each back — rails to the figures recorded on first sight, private domains to no
             // offset, the clock range to unpinned — and picks up any lever added later for free.
-            let mut silent = Attempts::silent();
-            write_xoc(drv.backend.as_mut(), gpu, st, &TuningProfile::default(), &mut silent, XocLever::ALL, true);
+            let mut levers = Attempts::new("-");
+            write_xoc(drv.backend.as_mut(), gpu, st, &TuningProfile::default(), &mut levers, XocLever::ALL, true);
+            not_restored = levers.errors;
             let name = st.device(gpu).name;
             st.applied = Some(TuningProfile::stock(&st.caps, Some(&name)));
             refresh_live_voltage_state(drv.backend.as_mut(), gpu, st);
         }
         self.log("Reset to driver defaults");
+        // The driver's own reset went through, so this is no failure, but it must not pass in silence.
+        for lever in not_restored {
+            self.log(&format!("Reset could not put back {lever}"));
+        }
         Ok(())
     }
 
@@ -2238,6 +2255,7 @@ impl TuningService {
 
     /// Write explicit per-point curve targets; every other point returns to stock. Empty clears.
     pub fn set_vf_curve_targets(&self, targets: &[VfCurveSample]) -> Result<()> {
+        self.allow_changes()?;
         let mut drv = lock(&self.inner.driver);
         let gpu = self.gpu();
         drv.backend.set_vf_curve_targets(gpu, targets)?;
@@ -2350,6 +2368,9 @@ impl TuningService {
         curve: &FanCurve,
         zero_rpm: Option<bool>,
     ) -> Vec<String> {
+        if let Err(e) = self.allow_changes() {
+            return vec![e.message];
+        }
         let mut a = Attempts::new("-");
         {
             let mut guard = lock(&self.inner.driver);
@@ -2428,7 +2449,7 @@ impl TuningService {
                 if let Ok(caps) = caps
                     && caps.can_set_fan_speed
                     && !caps.fan_curve_is_hardware
-                    && drv.backend.set_fan_auto(gpu).is_ok()
+                    && drv.backend.release_fans(gpu).is_ok()
                 {
                     released += 1;
                 }

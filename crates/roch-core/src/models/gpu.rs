@@ -513,8 +513,9 @@ impl Default for GpuTelemetry {
     }
 }
 
-/// Current applied tuning as read back from the driver.
-#[derive(Debug, Clone, PartialEq)]
+/// Current applied tuning as read back from the driver. Serialized only between the window and its
+/// Linux helper, never to a file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuTuningState {
     pub hardware_fan_curve: Option<FanCurve>,
     pub core_offset_mhz: i32,

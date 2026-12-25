@@ -5,6 +5,43 @@
 //! `NotSupported` falls through to the next one; any other status propagates.
 
 use crate::nvapi::{self, FanCoolerControlEntry, GpuHandle, NOT_SUPPORTED, NvError, NvResult};
+use crate::nvml;
+
+/// The installed driver as one number, 61692 for 616.92, or 0 when nothing says. Linux's NVAPI has no
+/// such call, so NVML's text answers there.
+pub fn driver_number() -> u32 {
+    nvapi::driver_version().ok().or_else(|| driver_number_of(&nvml::driver_version()?)).unwrap_or(0)
+}
+
+/// `616.92` is 61692, and so is a Linux build of it with a third part (`615.78.08` is 61578).
+fn driver_number_of(text: &str) -> Option<u32> {
+    let mut parts = text.split('.');
+    let branch: u32 = parts.next()?.trim().parse().ok()?;
+    let build: u32 = parts.next()?.trim().parse().ok()?;
+    (build < 100).then(|| branch.checked_mul(100)?.checked_add(build)).flatten()
+}
+
+/// The installed driver as its maker writes it, or "unknown".
+pub fn driver_text() -> String {
+    match nvapi::driver_version() {
+        Ok(v) => format!("{}.{:02}", v / 100, v % 100),
+        Err(_) => nvml::driver_version().unwrap_or_else(|| "unknown".into()),
+    }
+}
+
+/// VRAM figures: NVAPI's, or NVML's where NVAPI has no such call (Linux).
+pub fn memory_info(h: GpuHandle, nvml_index: i32) -> Option<nvapi::MemoryInfo> {
+    if let Ok(m) = nvapi::memory_info(h) {
+        return Some(m);
+    }
+    let (total, used) = nvml::memory_bytes(nvml_index)?;
+    let kb = |bytes: u64| u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+    Some(nvapi::MemoryInfo {
+        dedicated_kb: kb(total),
+        available_dedicated_kb: kb(total),
+        current_available_dedicated_kb: kb(total - used),
+    })
+}
 
 /// CoolerPolicy.None / .Manual.
 pub const POLICY_NONE: u32 = 0;
@@ -346,6 +383,15 @@ mod tests {
         assert_eq!(round_even_i32(pcm_percent(100_000)), 100);
         assert_eq!(round_even_i32(pcm_percent(116_667)), 117);
         assert_eq!(thermal_info_c(83 << 8), 83);
+    }
+
+    #[test]
+    fn a_driver_version_with_a_third_part_is_the_same_number() {
+        assert_eq!(driver_number_of("616.92"), Some(61692));
+        assert_eq!(driver_number_of("615.78.08"), Some(61578));
+        assert_eq!(driver_number_of("580.05"), Some(58005));
+        assert_eq!(driver_number_of("unknown"), None);
+        assert_eq!(driver_number_of("615"), None);
     }
 
     #[test]

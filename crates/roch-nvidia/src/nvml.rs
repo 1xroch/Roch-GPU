@@ -4,7 +4,7 @@
 //!
 //! NVML is a public, documented driver API, unlike the private clock-boost lock, so it is the
 //! dependable way to hold the core at a chosen point on the V/F curve. Writes need administrator
-//! rights and driver r465 or newer. nvml.dll is loaded from System32 only.
+//! rights and driver r465 or newer. The library is loaded from the driver's own folder only.
 //!
 //! One session per process (process-global, as the C# static class was), and it does not outlive
 //! a display driver reset — see [`session_may_be_stale`] for what that looked like and how it is
@@ -48,6 +48,7 @@ struct NvmlPciInfo {
 const _: () = assert!(std::mem::size_of::<NvmlPciInfo>() == 68);
 
 type InitFn = unsafe extern "C" fn() -> i32;
+type SystemTextFn = unsafe extern "C" fn(*mut c_char, u32) -> i32;
 type GetHandleFn = unsafe extern "C" fn(u32, *mut Device) -> i32;
 type SetLockedFn = unsafe extern "C" fn(Device, u32, u32) -> i32;
 type DeviceFn = unsafe extern "C" fn(Device) -> i32;
@@ -69,6 +70,7 @@ struct Api {
     _lib: roch_core::native::Library,
     init: Option<InitFn>,
     shutdown: Option<InitFn>,
+    get_driver_version: Option<SystemTextFn>,
     get_handle: Option<GetHandleFn>,
     set_locked: Option<SetLockedFn>,
     reset_locked: Option<DeviceFn>,
@@ -99,16 +101,23 @@ struct Api {
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
+/// The driver's NVML.
+pub const LIBRARY: &str = if cfg!(target_os = "linux") { "libnvidia-ml.so.1" } else { "nvml.dll" };
+
 fn api() -> Result<&'static Api, &'static String> {
     API.get_or_init(|| {
-        let lib = roch_core::native::load_system32("nvml.dll")
-            .map_err(|_| "nvml.dll not found (is the NVIDIA driver installed?)".to_string())?;
+        #[cfg(target_os = "linux")]
+        let lib = roch_core::native::load_driver_library(LIBRARY);
+        #[cfg(not(target_os = "linux"))]
+        let lib = roch_core::native::load_system32(LIBRARY);
+        let lib = lib.map_err(|_| format!("{LIBRARY} not found (is the NVIDIA driver installed?)"))?;
         // SAFETY: each signature matches the NVML header for that export.
         unsafe {
             use roch_core::native::optional_symbol as sym;
             Ok(Api {
                 init: sym(&lib, "nvmlInit_v2"),
                 shutdown: sym(&lib, "nvmlShutdown"),
+                get_driver_version: sym(&lib, "nvmlSystemGetDriverVersion"),
                 get_handle: sym(&lib, "nvmlDeviceGetHandleByIndex_v2"),
                 set_locked: sym(&lib, "nvmlDeviceSetGpuLockedClocks"),
                 reset_locked: sym(&lib, "nvmlDeviceResetGpuLockedClocks"),
@@ -144,7 +153,7 @@ fn api() -> Result<&'static Api, &'static String> {
 
 /// The C# `EntryPointNotFoundException` message shape.
 fn missing(name: &str) -> String {
-    format!("Unable to find an entry point named '{name}' in DLL 'nvml.dll'.")
+    format!("Unable to find an entry point named '{name}' in DLL '{LIBRARY}'.")
 }
 
 #[derive(Default)]
@@ -170,7 +179,7 @@ impl State {
         match api() {
             Err(e) => self.last_error = Some(e.clone()),
             Ok(a) => match a.init {
-                None => self.last_error = Some(format!("nvml.dll is too old: {}", missing("nvmlInit_v2"))),
+                None => self.last_error = Some(format!("{LIBRARY} is too old: {}", missing("nvmlInit_v2"))),
                 Some(init) => {
                     // SAFETY: nvmlInit_v2 takes no arguments.
                     let r = unsafe { init() };
@@ -301,7 +310,7 @@ fn describe(result: i32) -> String {
     }
 }
 
-/// True once nvml.dll has loaded and initialised. Safe to call repeatedly.
+/// True once NVML has loaded and initialised. Safe to call repeatedly.
 pub fn is_available() -> bool {
     state().is_available()
 }
@@ -507,6 +516,35 @@ pub fn max_graphics_clock_mhz(gpu_index: i32) -> i32 {
         Ok(unsafe { f(dev, CLOCK_GRAPHICS, &mut mhz) })
     });
     if ok { mhz as i32 } else { 0 }
+}
+
+/// The installed driver, as NVML spells it: `616.92` on Windows, `615.78.08` on Linux.
+pub fn driver_version() -> Option<String> {
+    let mut st = state();
+    if !st.is_available() {
+        return None;
+    }
+    let get = api().ok()?.get_driver_version?;
+    let mut buf = [0 as c_char; 80];
+    // SAFETY: the buffer's real length is passed; NVML terminates what it writes.
+    if unsafe { get(buf.as_mut_ptr(), buf.len() as u32) } != SUCCESS {
+        return None;
+    }
+    buf[buf.len() - 1] = 0;
+    // SAFETY: terminated just above.
+    let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Frame-buffer memory in bytes, `(total, used)`.
+pub fn memory_bytes(gpu_index: i32) -> Option<(u64, u64)> {
+    let mut m = NvmlMemory::default();
+    let ok = read(gpu_index, |a, dev| {
+        let f = a.get_memory_info.ok_or_else(|| missing("nvmlDeviceGetMemoryInfo"))?;
+        // SAFETY: valid out-pointer to a v1 nvmlMemory_t.
+        Ok(unsafe { f(dev, &mut m) })
+    });
+    (ok && m.total > 0).then_some((m.total, m.used.min(m.total)))
 }
 
 /// Whether BAR1 spans nearly all VRAM. A legacy 256 MB aperture means disabled; with Resizable BAR

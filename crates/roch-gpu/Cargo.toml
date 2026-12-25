@@ -23,11 +23,14 @@ roch-intel.workspace = true
 tray-icon = "0.26"
 winreg.workspace = true
 
-# On Linux there is no vendor DLL to load: the kernel's amdgpu driver is the interface. The window
+# On Linux the kernel's amdgpu driver is the interface for AMD cards, and NVIDIA's driver ships the
+# same NVAPI and NVML its Windows one does. The window
 # talks to Wayland or X11 directly, and both client libraries are loaded at run time, so the same
 # binary also runs the command line on a machine with no desktop installed.
 [target.'cfg(target_os = "linux")'.dependencies]
 roch-amdgpu.workspace = true
+roch-nvidia.workspace = true
+serde.workspace = true
 libc.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["wayland", "x11", "default_fonts"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }

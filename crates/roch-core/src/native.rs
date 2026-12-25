@@ -1,7 +1,8 @@
-//! Loading vendor DLLs from the installed driver.
+//! Loading vendor libraries from the installed driver.
 //!
-//! Every vendor library is resolved from System32 only — never beside the elevated executable or
-//! in its working folder, where a planted DLL would run with administrator rights.
+//! Every vendor library is resolved from System32 on Windows, and from the system's own library
+//! folders on Linux — never beside the elevated executable or in its working folder, where a planted
+//! one would run with administrator rights.
 
 use crate::{GpuError, Result};
 
@@ -21,6 +22,34 @@ pub fn load_system32(name: &str) -> Result<Library> {
 #[cfg(not(windows))]
 pub fn load_system32(name: &str) -> Result<Library> {
     Err(GpuError::new(format!("{name} is only available on Windows")))
+}
+
+/// Where distributions put a driver's 64-bit libraries: Arch and most others, Fedora and openSUSE,
+/// Debian and Ubuntu, and NixOS. All of them are root's to write.
+#[cfg(target_os = "linux")]
+const LIBRARY_FOLDERS: [&str; 4] = ["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/run/opengl-driver/lib"];
+
+/// Load a driver library from the system's library folders, by full path: a bare name would let
+/// `LD_LIBRARY_PATH` choose another, also for a program running as root.
+#[cfg(target_os = "linux")]
+pub fn load_driver_library(name: &str) -> Result<Library> {
+    let mut why = None;
+    for path in LIBRARY_FOLDERS.iter().map(|folder| std::path::Path::new(folder).join(name)) {
+        if !path.exists() {
+            continue;
+        }
+        // SAFETY: loading a driver-supplied library runs its initialisers; that is the point of the
+        // call, and only the system's own folders are looked in.
+        match unsafe { Library::new(&path) } {
+            Ok(library) => return Ok(library),
+            // A 32-bit copy in one folder does not rule out the right one in the next.
+            Err(e) => why = Some(e.to_string()),
+        }
+    }
+    Err(GpuError::new(match why {
+        Some(why) => format!("Could not load {name}: {why}"),
+        None => format!("{name} is not installed"),
+    }))
 }
 
 /// Resolve an export as a copied function pointer. `F` must be an `extern "system"`/`"C"` fn

@@ -311,7 +311,9 @@ impl ChildChrome {
         if self.maximum_sent.is_none() {
             return;
         }
-        let size = Vec2::new(size.x.round(), size.y.round() + CHILD_TITLE_HEIGHT).min(maximum_size(ctx));
+        // A pixel over: at a scale like 110 % the window can come out a fraction short, which is enough
+        // for a scroll bar.
+        let size = Vec2::new(size.x.round(), size.y.ceil() + 1.0 + CHILD_TITLE_HEIGHT).min(maximum_size(ctx));
         if self.fitted.is_none_or(|s| (s - size).length() > 1.0) {
             self.fitted = Some(size);
             self.resize(ctx, size);

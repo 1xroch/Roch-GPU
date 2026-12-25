@@ -405,6 +405,9 @@ impl CurveWindow {
         vm.queue_custom("Resetting the curve…", move |sh| {
             let result = sh.service.set_vf_curve_targets(&[]).map_err(|e| e.message);
             let reread = (result.is_ok() && intel).then(|| read_curve(&sh.service));
+            // What the card holds now, not the editor's idea of stock: that was worked out while the
+            // curve was still edited.
+            let after = (result.is_ok() && !intel).then(|| sh.service.read_vf_curve().unwrap_or_default());
             let readback =
                 (result.is_ok() && intel && sh.service.applied_profile().is_some()).then(|| Readback::gather(sh));
             Box::new(move |vm: &mut MainViewModel| {
@@ -415,7 +418,10 @@ impl CurveWindow {
                         let _ = tx.send(CurveMsg::Loaded { read: Box::new(read), note: Some((done, false)) });
                     }
                     (Ok(()), None) => {
-                        let _ = tx.send(CurveMsg::ResetToStock);
+                        let _ = tx.send(match after {
+                            Some(points) if !points.is_empty() => CurveMsg::Points(points),
+                            _ => CurveMsg::ResetToStock,
+                        });
                         let _ = tx.send(CurveMsg::Say(done, false));
                     }
                     (Err(e), _) => {

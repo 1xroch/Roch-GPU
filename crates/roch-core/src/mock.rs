@@ -540,12 +540,11 @@ impl GpuBackend for MockBackend {
         self.call("SetVoltageLock");
         self.volt_lock_mv = target_mv;
         // The other half of the one lock: a cap replaces a clock range written before it (RTX 5060
-        // Ti: a 210..2400 MHz range under a 950 mV cap ran at 2760 MHz). Clearing the cap leaves a
-        // range alone, as a range without a cap holds on the card.
-        if target_mv > 0 {
-            self.lock_lo = 0;
-            self.lock_hi = 0;
-        }
+        // Ti: a 210..2400 MHz range under a 950 mV cap ran at 2760 MHz), and releasing the cap
+        // releases a range too, even with no cap on (RTX 5070 Ti, driver 615.78: a 210..1500 MHz
+        // range held 1492 MHz until the cap was written as 0, then ran 2910 MHz).
+        self.lock_lo = 0;
+        self.lock_hi = 0;
         Ok(())
     }
 

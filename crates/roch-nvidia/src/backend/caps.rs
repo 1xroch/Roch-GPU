@@ -199,14 +199,23 @@ impl NvidiaBackend {
         let slot_value = |s: i32| ocp.iter().find(|c| c.slot == s).map(|c| c.value).unwrap_or(0);
         let ocp_nvvdd = slot_value(private::OCP_SLOT_NVVDD);
         let ocp_msvdd = slot_value(private::OCP_SLOT_MSVDD);
-        let can_ocp = ocp_nvvdd > 0 && ocp_msvdd > 0;
+        let reports_ocp = ocp_nvvdd > 0 && ocp_msvdd > 0;
         let ranges = private::read_ocp_ranges(g);
         // On R615+ a write is checked against a second, modern window; offer only what passes both.
-        let modern = if can_ocp { private::read_modern_ocp_windows(g) } else { None };
-        let (nv_lo, nv_hi) =
-            private::offered_ocp_window(private::range_for(&ranges, ocp_nvvdd), ocp_nvvdd, modern.map(|[nv, _]| nv));
-        let (ms_lo, ms_hi) =
-            private::offered_ocp_window(private::range_for(&ranges, ocp_msvdd), ocp_msvdd, modern.map(|[_, ms]| ms));
+        let modern = if reports_ocp { private::read_modern_ocp_windows(g) } else { None };
+        // An older driver does not say what stock is, only what is set now. On Linux the helper that runs
+        // as root has nobody else to ask, and a limit someone lowered would become its idea of stock.
+        let can_ocp = reports_ocp && (cfg!(windows) || modern.is_some());
+        let nv_range = private::range_for(&ranges, ocp_nvvdd);
+        let ms_range = private::range_for(&ranges, ocp_msvdd);
+        // The driver's own default where it names one: what is set now may be an earlier session's.
+        let stock_ocp = |now: i32, window: Option<crate::ocp::ModernWindow>| {
+            window.map(|w| w.default_ma).filter(|&ma| ma > 0).unwrap_or(now)
+        };
+        let ocp_nvvdd = stock_ocp(ocp_nvvdd, modern.map(|[nv, _]| nv));
+        let ocp_msvdd = stock_ocp(ocp_msvdd, modern.map(|[_, ms]| ms));
+        let (nv_lo, nv_hi) = private::offered_ocp_window(nv_range, ocp_nvvdd, modern.map(|[nv, _]| nv));
+        let (ms_lo, ms_hi) = private::offered_ocp_window(ms_range, ocp_msvdd, modern.map(|[_, ms]| ms));
 
         // Clock lock. NVML owns it; its reported maximum is the top of the range and its minimum the
         // floor (the 210 MHz fallback only when the driver reports none).

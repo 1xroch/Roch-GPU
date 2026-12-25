@@ -5,9 +5,13 @@
 //! so a backend never sees two calls at once and can keep plain mutable state.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::models::*;
 use crate::{GpuError, Result};
+
+/// Asks for the right to change the card; an error says why there is none.
+pub type Permission = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 pub trait GpuBackend: Send {
     fn backend_name(&self) -> String;
@@ -173,6 +177,18 @@ pub trait GpuBackend: Send {
 
     /// Return fan control to the driver/VBIOS.
     fn set_fan_auto(&mut self, gpu: usize) -> Result<()>;
+
+    /// The same on the way out, when there may be nothing to return. A backend that would have to ask
+    /// for permission first refuses instead: nothing was changed without it.
+    fn release_fans(&mut self, gpu: usize) -> Result<()> {
+        self.set_fan_auto(gpu)
+    }
+
+    /// How to ask for the right to change the card, where the platform asks the person for it. Called
+    /// with no lock held, since a password prompt can stay up for minutes. `None`: nothing to ask.
+    fn permission(&self) -> Option<Permission> {
+        None
+    }
 
     /// Restore all tunables to their driver defaults.
     fn reset_to_defaults(&mut self, gpu: usize) -> Result<()>;

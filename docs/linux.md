@@ -1,12 +1,12 @@
 # Roch GPU on Linux
 
-The same app as on Windows, the window and the command line, for **AMD cards using the kernel's `amdgpu` driver**. Wayland and X11 both work.
+The same app as on Windows, the window and the command line, for **AMD cards using the kernel's `amdgpu` driver** and **NVIDIA cards using NVIDIA's own driver**. Wayland and X11 both work.
 
 > Writing clocks and voltages to a GPU can crash the machine, corrupt work in progress, and in the extreme damage hardware.
 
-NVIDIA and Intel Arc are Windows only for now: their backends are built on vendor DLLs that do not exist on Linux. On a machine with only those cards, the app names what it found and says so.
+An NVIDIA card needs NVIDIA's driver with its `libnvidia-api.so.1` and `libnvidia-ml.so.1` (the `nvidia-utils` package on Arch); nouveau has no controls to offer. Intel Arc is Windows only for now, because its backend is built on a vendor DLL that does not exist on Linux. On a machine with only a card it cannot use, the app names what it found and says so. With an NVIDIA card in a Ryzen desktop, the processor's integrated Radeon is left out, as it has nothing to tune. With an NVIDIA and a Radeon card in one machine, Roch GPU runs the Radeon; start it with `ROCHGPU_VENDOR=nvidia` for the other. On NVIDIA drivers before 615 the two over-current limits are not offered, because those drivers do not say what stock is.
 
-Verified on two RX 7900 XTs with kernel 7.2: the [technical guide](development.md#verification-status) has what was run on hardware and what was not. Other cards follow from what the driver reports, but have not been tried.
+Verified on two RX 7900 XTs and an RTX 5070 Ti with kernel 7.2: the [technical guide](development.md#verification-status) has what was run on hardware and what was not. Other cards follow from what the driver reports, but have not been tried.
 
 ## Install
 
@@ -74,7 +74,7 @@ Reading sensors works as soon as it is installed:
 rochgpu info
 ```
 
-The tuning files belong to root. Run this once, and they are handed to you at every boot, so neither the window nor the command line needs root afterwards. No install does this for you, because it hands out control of the card:
+Changing a card takes root. Run this once, and neither the window nor the command line needs it afterwards. No install does this for you, because it hands out control of the card:
 
 ```bash
 sudo rochgpu setup
@@ -82,11 +82,17 @@ sudo rochgpu setup
 
 On a home install from source, write the path out, as in `sudo ~/.local/bin/rochgpu setup`, because sudo only searches its own short path. The program's own messages always give the command that works for your install.
 
-It writes one udev rule, `/etc/udev/rules.d/60-roch-gpu.rules`, and changes the owner of the files for the card now. `rochgpu setup --show` prints exactly what it would write. Use `--user NAME` to set it up for someone else.
+`rochgpu setup --show` prints exactly what it would write. Use `--user NAME` to set it up for someone else, and `sudo rochgpu setup --undo` to take it all back.
 
-Without it, reading still works, a change is refused with a message saying this, and `sudo rochgpu apply ...` works for one command at a time.
+**AMD.** The card's tuning files are handed to you at every boot by one udev rule, `/etc/udev/rules.d/60-roch-gpu.rules`, and now by changing their owner. Without it, reading still works, a change is refused with a message saying this, and `sudo rochgpu apply ...` works for one command at a time.
+
+**NVIDIA.** There are no files to hand out: NVIDIA's driver takes a change from root alone. So a small helper, which is this same program, makes the changes as root, and the window talks to it over a pipe. The setup writes `/etc/polkit-1/rules.d/49-rochgpu.rules`, which lets you start exactly that helper without a password from your own desktop session. From a home install it is a copy in `/usr/local/libexec/rochgpu-helper` that only root can write; a package's `/usr/bin/rochgpu` already is that, and is used as it is. Without the setup, your desktop asks for your password the first time you change something. The helper also reads the hot spot and each memory chip's temperature on an RTX 50 card, which the driver keeps to root; these rows stay hidden until it runs. If the window is killed or crashes, the helper gives any fan it held at a fixed speed back to the card.
+
+That is a real trade on either card: anything running as you can then change its clocks, voltage, power and fans without asking. Run the setup again after updating Roch GPU. A copy left over from another version is not used, and your desktop goes back to asking.
 
 ## Turn on the clock, voltage and fan controls
+
+This part is for AMD cards; an NVIDIA card has its controls once the setup above is done.
 
 By default the kernel only offers the power limit. Clock, voltage and fan controls exist only once the driver's overdrive feature is on:
 
@@ -100,7 +106,7 @@ While overdrive is on the kernel marks itself as tainted, so mention it in any k
 
 ## A card that says "Asleep"
 
-The kernel powers an idle card with no display attached down to D3cold. Roch GPU never wakes a sleeping card: it shows the card, reports it as asleep, and leaves its controls off until something else wakes it.
+This is about AMD cards. The kernel powers an idle card with no display attached down to D3cold. Roch GPU never wakes a sleeping card: it shows the card, reports it as asleep, and leaves its controls off until something else wakes it.
 
 The reason is a real hazard. On some machines a card fails to come back from D3cold, and everything that touches it then blocks in the kernel, in a state that cannot be killed. If you have a second card, check for it with:
 
@@ -123,12 +129,13 @@ The controls, ranges and units are the same wherever the kernel and Wayland allo
 | | Windows | Linux |
 |---|---|---|
 | Asking for permission | UAC prompt at each launch | `rochgpu setup`, once |
+| NVIDIA bus interface load | Shown | Left out: the Linux driver reports it near 100 % on an idle card |
 | RDNA 3 voltage control | Maximum voltage | Offset to the whole curve, the only voltage control amdgpu has |
 | Temperature limit | Where the driver offers it | Not offered: amdgpu's thermal limits are read-only |
 | Memory timing | Where the driver offers it | Not offered: no such control in amdgpu |
 | Tray icon | Yes | No: Wayland gives a program no way to hide its own window. Minimizing works as your desktop does, and on Hyprland see below |
 | Child windows with the main window out of sight | Keep updating | Keep updating, unless a fullscreen window covers the main window: see below |
-| Startup profile | Stays resident in the tray | Applies and exits. The firmware keeps running a hardware fan curve, but a software curve on an older card needs the window open |
+| Startup profile | Stays resident in the tray | Applies and exits. The firmware keeps running a hardware fan curve, but a software curve, which is what an NVIDIA card and an older Radeon have, needs the window open |
 | Window position, opacity | Remembered, adjustable | Up to your compositor |
 | Keeping the windows on top | In Settings | In Settings on X11. Wayland leaves it to your compositor, for example a window rule |
 
@@ -159,6 +166,7 @@ rochgpu info [--gpu 0]        cards, ranges, current settings, one sample, and w
 rochgpu sensors [--gpu 0]     every sensor
 rochgpu monitor [--gpu 0] [--interval 1000]
 rochgpu apply [--gpu 0] [--core 2500] [--core-min 500] [--mem 2600] [--power -5] [--uv -50] [--fan 60|auto]
+rochgpu apply [--gpu 0] [--core +60] [--mem +300] [--power 90] [--uv -50] [--fan 60|auto]
 rochgpu apply-profile <name> [--gpu 0]
 rochgpu reset [--gpu 0]
 rochgpu diag                  everything the driver reports, for bug reports
@@ -166,9 +174,9 @@ rochgpu startup --enable <profile> | --disable | --status
 rochgpu setup [--overdrive] [--keep-awake] [--user NAME] | --status | --show | --undo
 ```
 
-On RDNA 2 and 3, `--core` is the maximum core clock and `--core-min` the minimum, both in MHz. `--mem` is the maximum memory clock in MHz, in the same units as Windows. `--power` is a percentage above or below the card's default. `--uv` is a negative voltage offset in mV. Run `rochgpu info` for your card's ranges.
+The first `apply` line is for a Radeon and the second for an NVIDIA card. On NVIDIA cards the options are the same as on Windows: `--core` and `--mem` are offsets in MHz, and `--power` is a percentage of the card's default, 100 being stock. On RDNA 2 and 3, `--core` is the maximum core clock and `--core-min` the minimum, both in MHz. `--mem` is the maximum memory clock in MHz, in the same units as Windows. `--power` is a percentage above or below the card's default. `--uv` is a negative voltage offset in mV. Run `rochgpu info` for your card's ranges.
 
-A command with an option it does not know, or with a value missing, is refused before anything is written. A figure on the wrong scale (`--power 90` where the card takes -10 to +25) is left out with a note, and the rest is applied. `--key=value` works as well as `--key value`, `--help` after any command shows the help, and `rochgpu --version` prints the version.
+A command with an option it does not know, or with a value missing, is refused before anything is written. A figure on the wrong scale (`--power 90` where the card takes -10 to +25, or `--core 2500` where it takes an offset) is left out with a note, and the rest is applied; with nothing left to apply, nothing is changed and the exit code is 1. A memory clock such as 2600 is also a possible offset on NVIDIA, so that one is not caught. `--key=value` works as well as `--key value`, `--help` after any command shows the help, and `rochgpu --version` prints the version.
 
 GPU 0 is the card driving your display, then the rest in PCI order.
 

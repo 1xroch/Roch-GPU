@@ -295,7 +295,16 @@ mod tests {
         let path = std::env::temp_dir().join(format!("roch-gpu-test-{}.sock", std::process::id()));
         // What a crashed run leaves behind: a socket file nothing is listening on.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-        assert!(path.exists() && UnixStream::connect(&path).is_err());
+        // Another test starting a program holds a copy of every open socket until that program is
+        // running, so this one can go on answering for a moment after it is dropped.
+        let refused = (0..200).any(|_| {
+            let refused = UnixStream::connect(&path).is_err();
+            if !refused {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            refused
+        });
+        assert!(path.exists() && refused);
 
         let listener = imp::bind(&path).unwrap();
         let (tx, rx) = channel();

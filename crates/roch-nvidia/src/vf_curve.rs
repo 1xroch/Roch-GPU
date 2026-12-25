@@ -26,6 +26,33 @@ fn is_valid(p: &VfPoint) -> bool {
     p.voltage_uv > 0 && p.frequency_khz > 0
 }
 
+/// The stock curve behind a live one: each point less the delta applied to it.
+///
+/// The driver never lets a point fall below the one before it. A point lowered further than that is
+/// held up at its neighbour's frequency, and taking its delta off that gives more than its stock clock:
+/// 1100 mV at -200 MHz on an RTX 5070 Ti read back as 3155 MHz stock, where it is 2940. Stock itself
+/// never falls either, so a point is no higher than any after it. Only points with a delta of their own
+/// to subtract are judged.
+pub fn stock_from_live(live: &[VfPoint], deltas: &[i32]) -> Vec<VfPoint> {
+    let mut stock: Vec<VfPoint> = live
+        .iter()
+        .enumerate()
+        .map(|(i, p)| VfPoint::new(p.voltage_uv, p.frequency_khz.wrapping_sub(deltas.get(i).copied().unwrap_or(0))))
+        .collect();
+    let mut lowest = i32::MAX;
+    for i in (0..stock.len().min(deltas.len())).rev() {
+        if !is_valid(&live[i]) || !is_valid(&stock[i]) {
+            continue;
+        }
+        if deltas[i] < 0 {
+            // Not below what it reads live: a point is only ever held up, never pushed down.
+            stock[i].frequency_khz = stock[i].frequency_khz.min(lowest.max(live[i].frequency_khz));
+        }
+        lowest = lowest.min(stock[i].frequency_khz);
+    }
+    stock
+}
+
 /// Per-point frequency deltas (kHz) that flatten the curve at `cap_voltage_uv`.
 ///
 /// Points below the cap keep their stock frequency (delta 0). The point at the cap is lifted by
@@ -145,6 +172,52 @@ mod tests {
     fn stock() -> Vec<VfPoint> {
         // 700 mV→1500 MHz rising to 1100 mV→2700 MHz, 150 MHz per 50 mV.
         (0..=8).map(|k| VfPoint::new(((700 + k * 50) * 1000) as u32, (1500 + k * 150) * 1000)).collect()
+    }
+
+    /// What the driver shows for these deltas: no point below the one before it.
+    fn live(stock: &[VfPoint], deltas: &[i32]) -> Vec<VfPoint> {
+        let mut floor = 0;
+        stock
+            .iter()
+            .zip(deltas)
+            .map(|(p, d)| {
+                floor = floor.max(p.frequency_khz + d);
+                VfPoint::new(p.voltage_uv, floor)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_point_the_driver_holds_up_does_not_raise_its_stock_clock() {
+        let stock = stock();
+        // 1000 mV (2400 MHz) lowered by 400 is held at 950 mV's 2250.
+        let mut deltas = vec![0; stock.len()];
+        deltas[6] = -400_000;
+        let eff = live(&stock, &deltas);
+        assert_eq!(eff[6].frequency_khz, 2_250_000);
+        let read = stock_from_live(&eff, &deltas);
+        assert_eq!(read[6].frequency_khz, 2_550_000, "no higher than 1050 mV's own clock, not 2650");
+        assert!(read.iter().enumerate().all(|(i, p)| i == 6 || *p == stock[i]), "the rest are exact");
+
+        // Edits the driver takes as asked come back exactly, up or down, as does an untouched curve.
+        for deltas in [vec![0; 9], vec![75_000; 9], vec![-75_000; 9], vec![0, 0, 0, 0, 0, -100_000, 0, 60_000, 0]] {
+            assert_eq!(stock_from_live(&live(&stock, &deltas), &deltas), stock, "{deltas:?}");
+        }
+
+        // A flatten: every point after the cap is lowered to it, none below, so nothing is held up.
+        let deltas = flatten(&stock, 900_000);
+        assert_eq!(stock_from_live(&live(&stock, &deltas), &deltas), stock);
+
+        // Fewer deltas than points: the tail has nothing to subtract and is no limit on the rest.
+        let shifted: Vec<VfPoint> =
+            stock.iter().map(|p| VfPoint::new(p.voltage_uv, p.frequency_khz - 300_000)).collect();
+        let read = stock_from_live(&shifted, &[-300_000; 5]);
+        assert_eq!(read[..5], stock[..5]);
+
+        // Empty slots keep their place and set no limit.
+        let mut gaps = stock.clone();
+        gaps[3] = VfPoint::default();
+        assert_eq!(stock_from_live(&gaps, &[0; 9]), gaps);
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::buf::{Buf, rd_i16, rd_i32, rd_u32, wr_i32};
 use crate::domain_offset;
 use crate::nvapi::{self, GpuHandle, RawFn, id};
 use crate::ocp;
+use crate::wrapper;
 
 /// Slack allocated past the end of every private-call buffer.
 ///
@@ -378,9 +379,51 @@ pub fn parse_register_read(b: &[u8], i: usize) -> (u32, u32) {
     (rd_u32(b, op) >> 16, rd_u32(b, op + 16))
 }
 
+/// Reads registers for a process the driver refuses: `(PCI bus, offsets)` to one value per offset, or
+/// `None` when it cannot either.
+pub type RegisterReader = std::sync::Arc<dyn Fn(u32, &[u32]) -> Option<Vec<Option<u32>>> + Send + Sync>;
+
+static REGISTER_READER: std::sync::Mutex<Option<RegisterReader>> = std::sync::Mutex::new(None);
+
+/// Linux's driver answers a register read only for root. A window that is not root reads through its
+/// helper, which it names here; `None` goes back to asking the driver.
+pub fn set_register_reader(reader: Option<RegisterReader>) {
+    *REGISTER_READER.lock().unwrap_or_else(|e| e.into_inner()) = reader;
+}
+
+/// Whether `offset` is one of the temperature registers this file reads. Anything else is not for a
+/// helper to read on another process's word.
+pub fn is_temperature_register(offset: u32) -> bool {
+    if BLACKWELL_THERMAL_REGISTERS.iter().any(|(o, _, _)| *o == offset)
+        || matches!(offset, BLACKWELL_HOTSPOT_REGISTER | BLACKWELL_EDGE_REGISTER | GDDR_CLAMSHELL_REGISTER)
+    {
+        return true;
+    }
+    let every = MemoryLayout { clamshell: false, partitions: (0..GDDR_PARTITIONS).collect() };
+    memory_chip_registers(&every).contains(&offset)
+}
+
+#[cfg(target_os = "linux")]
+fn runs_as_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    static ROOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // A process's own folder in /proc belongs to the user it runs as. Unreadable: let the driver say.
+    *ROOT.get_or_init(|| std::fs::metadata("/proc/self").map_or(true, |own| own.uid() == 0))
+}
+
 /// Read 32-bit GPU registers, as few driver calls as the batch size allows (one for up to 256).
 /// `Err` carries the call's status (-1: not exported); an op the driver refused reads `None`.
 pub fn read_registers(h: GpuHandle, offsets: &[u32]) -> Result<Vec<Option<u32>>, i32> {
+    let reader = REGISTER_READER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(reader) = reader {
+        let bus = nvapi::bus_id(h).ok().and_then(|b| u32::try_from(b).ok()).ok_or(-1)?;
+        return reader(bus, offsets).ok_or(-1);
+    }
+    // Linux's driver refuses every one of these to anyone but root, and the kernel logs each refusal.
+    #[cfg(target_os = "linux")]
+    if !runs_as_root() {
+        return Ok(vec![None; offsets.len()]);
+    }
     let f = raw(FN_REGISTER_OP).ok_or(-1)?;
     let mut values = Vec::with_capacity(offsets.len());
     for chunk in offsets.chunks(REG_OP_SLOTS) {
@@ -1365,7 +1408,7 @@ pub fn write_ocp_limit(h: GpuHandle, slot: i32, milliamps: i32) -> Option<String
     }
     let at = ocp_value_offset(slot as usize);
     let current_ma = b.i32(at);
-    let driver = nvapi::driver_version().unwrap_or(0);
+    let driver = wrapper::driver_number();
     if driver >= 61500 && current_ma != milliamps {
         // R615+ accepts legacy reads but needs the full modern control layout for writes.
         return ocp::modern_apply(
@@ -1468,7 +1511,7 @@ pub fn read_ocp_ranges(h: GpuHandle) -> Vec<OcpRange> {
 /// The modern (R615+) OCP windows for NVVDD and MSVDD — what a write on these drivers is checked
 /// against. `None` on older drivers, or when the payload is not the known layout or not sane.
 pub fn read_modern_ocp_windows(h: GpuHandle) -> Option<[ocp::ModernWindow; 2]> {
-    if nvapi::driver_version().unwrap_or(0) < 61500 {
+    if wrapper::driver_number() < 61500 {
         return None;
     }
     let ranges = ocp::read_modern_ranges(|d| call_ocp_buffer(h, FN_OCP_GET_RANGES, d)).ok()?;

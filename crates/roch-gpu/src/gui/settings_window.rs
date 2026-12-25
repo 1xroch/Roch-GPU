@@ -81,7 +81,9 @@ impl SettingsWindow {
             .builder("Roch GPU — Settings", vec2(640.0, 600.0), icon, Placement::CenterOwner, main)
             .with_min_inner_size(self.chrome.min_size(vec2(520.0, 420.0)));
         ctx.show_viewport_immediate(Self::id(), builder, |ui, _| {
-            let mut closed = self.chrome.frame(ui, dark) || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            // Escape first closes a colour picker left open, which looks after itself.
+            let escape = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ui.ctx());
+            let mut closed = self.chrome.frame(ui, dark) || escape;
             let palette = theme::pal(ui.ctx());
             settings_style(ui, &palette);
             egui::Panel::bottom("gpu-settings-footer")
@@ -554,7 +556,8 @@ fn section(ui: &mut Ui, title: &str) {
     let palette = theme::pal(ui.ctx());
     ui.add_space(8.0);
     ui.label(RichText::new(title).color(palette.text));
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    // A pixel short: rounded up at a scale like 110 %, the full width asks for a sideways scroll bar.
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width() - 1.0, 1.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 0.0, palette.border);
     ui.add_space(2.0);
 }

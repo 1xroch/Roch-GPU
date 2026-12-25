@@ -7,7 +7,7 @@
 pkgname=roch-gpu-bin
 pkgver=1.1.8
 pkgrel=1
-pkgdesc='GPU tuning and monitoring for AMD cards: clocks, voltage, power and fans'
+pkgdesc='GPU tuning and monitoring for NVIDIA and AMD cards: clocks, voltage, power and fans'
 arch=(x86_64)
 url='https://github.com/1xroch/Roch-GPU'
 license=(GPL-3.0-or-later)
@@ -23,6 +23,8 @@ optdepends=(
   'libxkbcommon-x11: the window on X11'
   'fontconfig: the system fonts, and the font list in Settings'
   'xdg-utils: opening links from the window'
+  'nvidia-utils: NVIDIA cards'
+  'polkit: changing an NVIDIA card'
   'zenity: asking questions in a dialog (kdialog works too)'
 )
 provides=(roch-gpu)

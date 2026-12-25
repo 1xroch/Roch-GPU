@@ -5,6 +5,9 @@
 //! person who ran the setup, at every boot, and everything else runs as that person. Windows asks for
 //! the same permission with a UAC prompt at each launch; here it is asked once.
 //!
+//! An NVIDIA card has no such files: its driver takes a change only from root. There the setup lets that
+//! person start the NVIDIA helper without a password instead (see [`crate::nvidia_linux`]).
+//!
 //! Two kernel settings live beside it, both opt-in because both change how the driver behaves:
 //! `--overdrive` (the clock, voltage and fan controls exist only with this on) and `--keep-awake` (for
 //! a card that does not come back from the kernel's idle power-down).
@@ -18,8 +21,10 @@ use roch_amdgpu::sysfs;
 use roch_core::services::profile_store::storage_root;
 
 use crate::cli::Opts;
+use crate::nvidia_linux::install as nvidia;
 
-const RULES_PATH: &str = "/etc/udev/rules.d/60-roch-gpu.rules";
+/// Readable by everyone, so it is also where setup records what it did for an NVIDIA card.
+pub const RULES_PATH: &str = "/etc/udev/rules.d/60-roch-gpu.rules";
 const MODPROBE_PATH: &str = "/etc/modprobe.d/roch-gpu.conf";
 const DRM_ROOT: &str = "/sys/class/drm";
 const FEATURE_MASK: &str = "/sys/module/amdgpu/parameters/ppfeaturemask";
@@ -128,10 +133,25 @@ fn status(out: &mut dyn Write) -> i32 {
             say!(out, "Permission: not set up. Changes need sudo until `{}` has been run.", sysfs::setup_command(""));
         }
     }
-    for dir in sysfs::amdgpu_device_dirs(Path::new(DRM_ROOT)) {
-        let files = sysfs::owned_files(&dir);
+    if nvidia::has_card() {
+        say!(
+            out,
+            "NVIDIA    : {}",
+            if nvidia::is_ready() {
+                "the helper starts without a password".to_string()
+            } else {
+                format!("the first change asks for a password. `{}` stops that.", sysfs::setup_command(""))
+            }
+        );
+    }
+    let amd = sysfs::amdgpu_device_dirs(Path::new(DRM_ROOT));
+    for dir in &amd {
+        let files = sysfs::owned_files(dir);
         let writable = files.iter().filter(|f| sysfs::can_write(f)).count();
         say!(out, "  {}: this user can write {writable} of {} tuning files", dir.display(), files.len());
+    }
+    if amd.is_empty() && nvidia::has_card() {
+        return 0; // what is left is about amdgpu
     }
     let mask = sysfs::read_text(Path::new(FEATURE_MASK));
     let on = mask.as_deref().and_then(parse_hex).is_some_and(|m| m & OVERDRIVE_BIT != 0);
@@ -194,16 +214,39 @@ fn allow_user(o: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         say!(err, "There is no user called '{name}'.");
         return 2;
     };
-    if let Err(e) = std::fs::write(RULES_PATH, udev_rules(&name, &uid.to_string())) {
+    let helper = if nvidia::has_card() {
+        match nvidia::install(&name) {
+            Ok(program) => Some(program),
+            Err(e) => {
+                say!(err, "Could not set up the NVIDIA helper: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let mut rules = udev_rules(&name, &uid.to_string());
+    if let Some(program) = &helper {
+        rules.push_str(&nvidia::record(program, &name));
+    }
+    if let Err(e) = std::fs::write(RULES_PATH, rules) {
         say!(err, "Could not write {RULES_PATH}: {e}");
         return 1;
     }
     reload_udev();
     let changed = chown_now(uid);
-    say!(
-        out,
-        "{name} can now change the card without sudo: {changed} tuning files handed over, and {RULES_PATH} does the same at every boot."
-    );
+    if let Some(program) = &helper {
+        say!(out, "{name} can now change the NVIDIA card without a password, through {program}.");
+        if program == nvidia::INSTALLED {
+            say!(out, "That is a copy of this program: run setup again after updating Roch GPU.");
+        }
+    }
+    if changed > 0 || helper.is_none() {
+        say!(
+            out,
+            "{name} can now change the card without sudo: {changed} tuning files handed over, and {RULES_PATH} does the same at every boot."
+        );
+    }
     0
 }
 
@@ -242,6 +285,9 @@ fn undo(out: &mut dyn Write) -> i32 {
         chown_now(0);
         say!(out, "Removed {RULES_PATH}. The tuning files belong to root again.");
     }
+    for file in nvidia::uninstall() {
+        say!(out, "Removed {file}.");
+    }
     if std::fs::remove_file(MODPROBE_PATH).is_ok() {
         say!(out, "Removed {MODPROBE_PATH}.");
         changed_boot = true;
@@ -263,6 +309,9 @@ fn show(o: &Opts, out: &mut dyn Write) -> i32 {
     say!(out, "# {RULES_PATH}");
     let owner = storage_root::account_named(&name).map_or_else(|| name.clone(), |account| account.uid.to_string());
     let _ = out.write_all(udev_rules(&name, &owner).as_bytes());
+    if nvidia::has_card() {
+        nvidia::show(&name, out);
+    }
     let mask = sysfs::read_text(Path::new(FEATURE_MASK)).as_deref().and_then(parse_hex).unwrap_or(0xffff_ffff);
     say!(out);
     say!(out, "# {MODPROBE_PATH}, with --overdrive and --keep-awake");

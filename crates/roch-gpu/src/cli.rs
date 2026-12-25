@@ -569,6 +569,12 @@ fn int(s: &str) -> CliResult<i32> {
     s.trim().parse::<i32>().map_err(|_| CliError::BadNumber)
 }
 
+/// Whether an offset is so far past the highest one the card takes that it must be a clock, as a Radeon
+/// takes. One a little past it is left to the service, which narrows it and says so.
+fn another_scale(mhz: i32, highest: i32) -> bool {
+    mhz > highest.saturating_add(highest / 2)
+}
+
 /// Fold the command-line options into a profile read from the card. Returns the CLI's own notes
 /// (flags this card cannot honour, levers armed) ahead of whatever the apply reports.
 pub fn build_apply_profile(
@@ -586,6 +592,11 @@ pub fn build_apply_profile(
             notes.push(format!(
                 "{NOTE_PREFIX} on this card --core is the maximum core clock, {lo}..{hi} MHz (stock {}) — {v} ignored.",
                 caps.core_clock_default_mhz
+            ));
+        } else if caps.can_set_core_offset && !caps.core_clock_is_absolute && another_scale(mhz, hi) {
+            // The other way round: "--core 2500" would be narrowed to the highest offset the driver takes.
+            notes.push(format!(
+                "{NOTE_PREFIX} on this card --core is a change from stock, {lo}..{hi} MHz — {v} ignored."
             ));
         } else {
             p.core_offset_mhz = mhz;
@@ -615,6 +626,10 @@ pub fn build_apply_profile(
                 "{NOTE_PREFIX} on this card --mem is the maximum memory clock, {lo}..{hi} {} — {v} ignored.",
                 caps.memory_clock_unit
             ));
+        } else if caps.can_set_memory_offset && lo <= 0 && another_scale(mhz, hi) {
+            notes.push(format!(
+                "{NOTE_PREFIX} on this card --mem is a change from stock, {lo}..{hi} MHz — {v} ignored."
+            ));
         } else {
             p.memory_offset_mhz = mhz;
         }
@@ -627,6 +642,11 @@ pub fn build_apply_profile(
         if caps.can_set_power_limit && lo < 0 && !(lo..=hi).contains(&percent) {
             notes.push(format!(
                 "{NOTE_PREFIX} on this card --power is a change from the default limit, {lo}..{hi} % — {v} ignored."
+            ));
+        } else if caps.can_set_power_limit && lo > 0 && percent < lo / 2 {
+            // And "--power -5" would be the card's lowest limit here, not a little under its default.
+            notes.push(format!(
+                "{NOTE_PREFIX} on this card --power is a percentage of the default limit, {lo}..{hi} % — {v} ignored."
             ));
         } else {
             p.power_limit_percent = percent;
@@ -668,6 +688,11 @@ pub fn build_apply_profile(
             ));
         } else {
             p.voltage_offset_mv = mv;
+            // The profile starts from what is on the card. A cap read from there would win over the offset
+            // asked for: after --uv -100, neither --uv 0 nor --uv -50 changed a thing, and both said Applied.
+            if caps.voltage_style == VoltageControlStyle::Absolute {
+                p.target_voltage_mv = 0;
+            }
         }
     }
     if let Some(v) = o.get("clock-min") {
@@ -793,7 +818,20 @@ pub fn build_apply_profile(
 fn apply(svc: &TuningService, o: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> CliResult<i32> {
     let current = svc.read_current_as_profile()?;
     let caps = svc.capabilities();
+    let before = TuningProfile { xoc_armed: XocLever::NONE, ..current.clone() };
     let (p, mut notes) = build_apply_profile(current, &caps, o)?;
+    // Every figure given was refused: an apply would still put unnamed levers back to stock, and then say
+    // "Applied." of what it left out.
+    // Extra fan duties are not a refusal: the fans the card does have still get theirs.
+    let refused = notes.iter().filter(|n| n.ends_with(" ignored.") && !n.ends_with(" are ignored.")).count();
+    let given = o.0.keys().filter(|key| !matches!(key.as_str(), "gpu" | "mock")).count();
+    if refused > 0 && refused == given && p == before {
+        for note in &notes {
+            outln!(out, "{note}");
+        }
+        outln!(err, "Nothing was changed.");
+        return Ok(1);
+    }
     notes.extend(svc.apply(&p));
     let applied = svc.applied_profile().unwrap_or(p);
     notes.extend(soft_thermal_note(&caps, &applied));
@@ -996,7 +1034,13 @@ fn run_domains(nv: &mut dyn nv_domains::DomainAccess, gpu: usize, o: &Opts, out:
     if let Some(slot) = o.get("slot").and_then(|s| s.trim().parse::<i32>().ok()) {
         let mhz = o.get("offset").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
         let before = nv.read(gpu).into_iter().find(|d| d.slot == slot).map(|d| d.measured_mhz).unwrap_or(0);
-        let status = nv.set_offset(gpu, slot, mhz);
+        let status = match nv.set_offset(gpu, slot, mhz) {
+            Ok(status) => status,
+            Err(e) => {
+                outln!(out, "slot {slot}: nothing written. {}", e.message);
+                return 1;
+            }
+        };
         std::thread::sleep(Duration::from_millis(300));
         let after = nv.read(gpu).into_iter().find(|d| d.slot == slot).unwrap_or_default();
         outln!(
@@ -1026,6 +1070,8 @@ fn fmt_domain(d: &nv_domains::ClockDomain) -> String {
 /// The `domains` verb reaches the private clock-domain family through this small seam, so the
 /// verb body can be tested against a fake without a card.
 pub mod nv_domains {
+    #[cfg(target_os = "linux")]
+    use crate::nvidia_linux::LinuxNvidia as NvidiaBackend;
     use roch_core::GpuBackend;
     #[cfg(windows)]
     use roch_nvidia::NvidiaBackend;
@@ -1047,23 +1093,23 @@ pub mod nv_domains {
     pub trait DomainAccess {
         fn read(&mut self, gpu: usize) -> Vec<ClockDomain>;
         /// The driver status of the write; 0 = accepted.
-        fn set_offset(&mut self, gpu: usize, slot: i32, mhz: i32) -> i32;
+        fn set_offset(&mut self, gpu: usize, slot: i32, mhz: i32) -> roch_core::Result<i32>;
     }
 
     /// The backend as an NVIDIA one, or `None` for any other vendor (and the mock).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn nvidia(b: &mut dyn GpuBackend) -> Option<&mut dyn DomainAccess> {
         let nv = b.as_any_mut()?.downcast_mut::<NvidiaBackend>()?;
         Some(nv)
     }
 
     /// No NVIDIA backend on this platform, so there is nothing to reach.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn nvidia(_b: &mut dyn GpuBackend) -> Option<&mut dyn DomainAccess> {
         None
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     impl DomainAccess for NvidiaBackend {
         fn read(&mut self, gpu: usize) -> Vec<ClockDomain> {
             self.read_clock_domains(gpu)
@@ -1080,7 +1126,13 @@ pub mod nv_domains {
                 .collect()
         }
 
-        fn set_offset(&mut self, gpu: usize, slot: i32, mhz: i32) -> i32 {
+        #[cfg(windows)]
+        fn set_offset(&mut self, gpu: usize, slot: i32, mhz: i32) -> roch_core::Result<i32> {
+            Ok(self.set_clock_domain_offset(gpu, slot, mhz))
+        }
+
+        #[cfg(not(windows))]
+        fn set_offset(&mut self, gpu: usize, slot: i32, mhz: i32) -> roch_core::Result<i32> {
             self.set_clock_domain_offset(gpu, slot, mhz)
         }
     }
@@ -1338,12 +1390,26 @@ fn usage(out: &mut dyn Write) {
         let text = USAGE
             .replace("RochGPU.exe", EXE_NAME)
             .replace("needs admin for writes", "writes need `setup`, once")
-            .replace("[--core +150] [--core-min 500] [--mem +800] [--power 90]", "[--core 2500] [--core-min 500] [--mem 2600] [--power -5]")
+            .replace("[--core +150] [--core-min 500] [--mem +800] [--power 90]", "[--core N] [--core-min N] [--mem N] [--power N]")
             .replace(
                 "--core / --uv on AMD RDNA 3: the maximum core clock (MHz) and maximum voltage (mV), not offsets;",
                 "--core on AMD RDNA 2 and 3: the maximum core clock (MHz), not an offset; --uv: a negative voltage offset (mV);",
             );
         outln!(out, "{text}");
+        outln!(out, "  The figures are not the same on every card; `info` prints yours:");
+        outln!(
+            out,
+            "    NVIDIA   changes from stock in MHz, and % of the default power: apply --core +60 --mem +300 --power 90"
+        );
+        outln!(
+            out,
+            "    Radeon   the clocks themselves in MHz, and % more or less power: apply --core 2500 --mem 2600 --power -5"
+        );
+        outln!(
+            out,
+            "  With a card of each in one machine the Radeon is used; {}=nvidia picks the other.",
+            crate::backends::VENDOR_VARIABLE
+        );
         outln!(
             out,
             "  {EXE_NAME} setup [--overdrive] [--keep-awake] [--user NAME]   run with sudo: allow this user to change"
@@ -1404,6 +1470,19 @@ mod tests {
         let (code, _, err) = run_mock("apply --mock --nvvdd-ocp 3000000", &store);
         assert_eq!(code, 2, "{err}");
         assert!(err.contains("not a number"), "{err}");
+        let _ = std::fs::remove_dir_all(store);
+    }
+
+    #[test]
+    fn an_apply_whose_every_figure_was_refused_does_not_say_applied() {
+        let store = temp_store("all-refused");
+        let (code, out, err) = run_mock("apply --mock --core 9000", &store);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(out.contains("9000 ignored.") && !out.contains("Applied"), "{out}");
+        assert!(err.contains("Nothing was changed."), "{err}");
+        let (code, out, err) = run_mock("apply --mock --core 9000 --power 90", &store);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.contains("9000 ignored.") && out.contains("Applied."), "{out}");
         let _ = std::fs::remove_dir_all(store);
     }
 
@@ -1602,11 +1681,11 @@ mod tests {
         fn read(&mut self, _gpu: usize) -> Vec<nv_domains::ClockDomain> {
             self.0.clone()
         }
-        fn set_offset(&mut self, _gpu: usize, slot: i32, mhz: i32) -> i32 {
+        fn set_offset(&mut self, _gpu: usize, slot: i32, mhz: i32) -> roch_core::Result<i32> {
             for d in self.0.iter_mut().filter(|d| d.slot == slot) {
                 d.offset_mhz = mhz;
             }
-            0
+            Ok(0)
         }
     }
 
@@ -1670,6 +1749,42 @@ mod tests {
             build_apply_profile(TuningProfile::default(), &caps, &Opts::parse(&args("--core"))),
             Err(CliError::BadNumber)
         ));
+    }
+
+    /// The same the other way: a Radeon's clocks on a card that takes changes from stock.
+    #[test]
+    fn absolute_figures_are_refused_where_the_card_takes_offsets() {
+        let nvidia = GpuCapabilities {
+            can_set_core_offset: true,
+            core_offset_min_mhz: -1000,
+            core_offset_max_mhz: 1000,
+            can_set_memory_offset: true,
+            memory_offset_min_mhz: -1000,
+            memory_offset_max_mhz: 3000,
+            can_set_power_limit: true,
+            power_limit_min_percent: 83,
+            power_limit_max_percent: 117,
+            ..Default::default()
+        };
+        let build = |flags: &str| {
+            let now = TuningProfile { power_limit_percent: 100, ..Default::default() };
+            let (p, notes) = build_apply_profile(now, &nvidia, &Opts::parse(&args(flags))).unwrap();
+            ((p.core_offset_mhz, p.memory_offset_mhz, p.power_limit_percent), notes.len())
+        };
+        assert_eq!(build("--core 2500 --mem 20000 --power -5"), ((0, 0, 100), 3));
+        assert_eq!(build("--core +60 --mem +300 --power 90"), ((60, 300, 90), 0));
+        assert_eq!(build("--power 80"), ((0, 0, 80), 0), "a little too far is narrowed, with a note from the apply");
+    }
+
+    /// The profile starts from the card, whose undervolt reads back as a cap in mV.
+    #[test]
+    fn a_new_undervolt_replaces_the_cap_already_on_the_card() {
+        let caps = GpuCapabilities { voltage_style: VoltageControlStyle::Absolute, ..Default::default() };
+        let capped = TuningProfile { target_voltage_mv: 995, ..Default::default() };
+        for (flags, want) in [("--uv 0", (0, 0)), ("--uv -50", (-50, 0)), ("--power 90", (0, 995))] {
+            let (p, _) = build_apply_profile(capped.clone(), &caps, &Opts::parse(&args(flags))).unwrap();
+            assert_eq!((p.voltage_offset_mv, p.target_voltage_mv), want, "{flags}");
+        }
     }
 
     #[test]
@@ -1755,13 +1870,13 @@ mod tests {
         assert_eq!(s.nvvdd_default_max_by_gpu.get("Simulated RTX 4070 SUPER"), Some(&1035));
         assert_eq!(s.msvdd_default_max_by_gpu.get("Simulated RTX 4070 SUPER"), Some(&985));
 
-        let (code, out, err) = run_mock("apply --mock --core 5000 --temp 70 --nvvdd 1100 --fan 60,70,80,90", &store);
+        let (code, out, err) = run_mock("apply --mock --core 1200 --temp 70 --nvvdd 1100 --fan 60,70,80,90", &store);
         assert_eq!(code, 0, "{err}");
         assert_eq!(
             out,
             "Note: armed for this apply: Nvvdd.\n\
              Note: this card reports 3 fan(s) — the extra duties are ignored.\n\
-             Note: core offset 5000 MHz is outside this card's range — applied 1000 MHz instead.\n\
+             Note: core offset 1200 MHz is outside this card's range — applied 1000 MHz instead.\n\
              Applied.\n"
         );
 
@@ -1843,12 +1958,9 @@ mod tests {
         assert_eq!(code, 2, "not a number");
 
         // A card with a hardware limit points at --temp instead.
-        let (code, out, _) = run_mock("apply --mock --soft-temp 80", &store);
-        assert_eq!(code, 0);
-        assert_eq!(
-            out,
-            "Note: this card has a temperature limit of its own (--temp) — software limit 80°C ignored.\nApplied.\n"
-        );
+        let (code, out, err) = run_mock("apply --mock --soft-temp 80", &store);
+        assert_eq!((code, err.as_str()), (1, "Nothing was changed.\n"));
+        assert_eq!(out, "Note: this card has a temperature limit of its own (--temp) — software limit 80°C ignored.\n");
 
         // A saved profile carrying it gets the same note from apply-profile.
         let ps = ProfileStore::new(Some(store.clone())).unwrap();

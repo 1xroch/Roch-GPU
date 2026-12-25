@@ -12,9 +12,11 @@ EOF
 
 post_remove() {
   local rules=/etc/udev/rules.d/60-roch-gpu.rules modprobe=/etc/modprobe.d/roch-gpu.conf
+  local nvidia=/etc/polkit-1/rules.d/49-rochgpu.rules
   if [ -e "$rules" ]; then
     echo "Still in place: $rules, which hands the card's tuning files to a user at every boot."
-    echo "To take that back: sudo rm $rules"
+    echo "With an NVIDIA card there is also $nvidia, which let a user start the helper as root."
+    echo "To take both back: sudo rm -f $rules $nvidia"
   fi
   if [ -e "$modprobe" ]; then
     echo "Still in place: $modprobe, which sets amdgpu's options (overdrive, keep awake)."

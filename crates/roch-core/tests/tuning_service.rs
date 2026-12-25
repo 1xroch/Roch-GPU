@@ -1393,6 +1393,26 @@ fn clock_range_lever_keeps_the_voltage_cap() {
     assert!(!has_call(&plain, "SetVoltageLock"), "no cap was set, so none is written");
 }
 
+/// The same lock the other way: an Apply without a cap releases the cap, which takes a range already
+/// written with it. The range has to be on the card when the Apply is done.
+#[test]
+fn an_armed_range_is_on_the_card_after_an_apply_without_a_cap() {
+    let svc = new_svc();
+    let ranged = TuningProfile {
+        xoc_armed: XocLever::CLOCK_RANGE,
+        clock_lock_min_mhz: 300,
+        clock_lock_max_mhz: 1500,
+        ..profile()
+    };
+    for _ in 0..2 {
+        svc.apply(&ranged);
+        let s = st(&svc);
+        assert_eq!((s.locked_clock_min_mhz, s.locked_clock_max_mhz), (300, 1500));
+    }
+    svc.apply(&profile());
+    assert_eq!(st(&svc).locked_clock_max_mhz, 0, "disarmed, it is handed back");
+}
+
 /// One lock: a cap replaces an armed Clock Range, so clearing the cap ("Remove flatten" in the curve
 /// editor) must write the range back, or the card runs unpinned while the lever reads as live.
 #[test]

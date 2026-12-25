@@ -127,15 +127,12 @@ impl NvidiaBackend {
         nvapi::clock_boost_table_gpu_deltas(g).unwrap_or_else(|_| vec![0; count])
     }
 
-    /// The stock curve: the live curve with any currently-applied deltas subtracted out.
+    /// The stock curve: the live curve with any currently-applied deltas subtracted out (see
+    /// `vf_curve::stock_from_live`).
     pub(super) fn read_base_curve(&mut self, gpu: usize, g: GpuHandle) -> NvResult<Vec<VfPoint>> {
         let curve = self.read_effective_curve(gpu, g)?;
         let deltas = self.read_curve_deltas(gpu, g, curve.len());
-        Ok(curve
-            .iter()
-            .enumerate()
-            .map(|(i, p)| VfPoint::new(p.voltage_uv, p.frequency_khz.wrapping_sub(deltas.get(i).copied().unwrap_or(0))))
-            .collect())
+        Ok(vf_curve::stock_from_live(&curve, &deltas))
     }
 
     /// The driver's delta range, ordered (a reversed pair would make a clamp meaningless); ±1 GHz
@@ -191,6 +188,10 @@ impl NvidiaBackend {
                 let _ = self.try_write_boost_lock(g, 0, recipe);
             } else {
                 self.try_write_boost_lock(g, 0, recipe)?;
+                // It is the same driver lock as the NVML range, so the range went with it (RTX 5070 Ti);
+                // remembered, it would read back as live.
+                let lock = self.clock_lock(gpu);
+                (lock.min_mhz, lock.max_mhz) = (0, 0);
             }
             if let Some(e) = nvml_err
                 && self.clock_lock_of(gpu).nvml_cap_mhz > 0

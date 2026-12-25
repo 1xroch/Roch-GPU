@@ -14,6 +14,7 @@ use crate::gui::widgets::{self, ButtonKind};
 
 const WIDTH: f32 = 430.0;
 const MIN_HEIGHT: f32 = 600.0;
+const STATUS_LINES: f32 = 3.0;
 
 #[derive(Default)]
 pub struct XocWindow {
@@ -56,7 +57,12 @@ fn body(ui: &mut Ui, vm: &mut MainViewModel) {
         ui.set_width(ui.available_width());
         ui.label(RichText::new("XOC").font(theme::bold(BODY)).color(p.text));
         ui.add_space(8.0);
-        ui.add(egui::Label::new(RichText::new(vm.xoc_status_text()).font(theme::regular(BODY))).wrap());
+        // Room for the longest usual status, so the buttons below stay put while levers are switched.
+        let room = ui.fonts_mut(|f| f.row_height(&theme::regular(BODY))) * STATUS_LINES;
+        ui.allocate_ui(vec2(ui.available_width(), room), |ui| {
+            ui.set_min_height(room);
+            ui.add(egui::Label::new(RichText::new(vm.xoc_status_text()).font(theme::regular(BODY))).wrap());
+        });
     });
     ui.add_space(8.0);
 

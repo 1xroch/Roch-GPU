@@ -17,6 +17,7 @@ use crate::{GpuError, Result, only_notes};
 /// The applier: writes a profile to the card and returns its messages (errors and notes). A
 /// failure that would have been an exception in the C# build is returned as a message.
 pub type ApplyFn = Box<dyn FnMut(TuningProfile) -> Vec<String> + Send>;
+type ReadyFn = Box<dyn Fn() -> Result<()> + Send>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -53,6 +54,8 @@ impl State {
 pub struct ProfileRecovery {
     path: PathBuf,
     key: String,
+    /// Whether a trial can be applied at all, asked before one is written down.
+    ready: ReadyFn,
     apply: ApplyFn,
     defaults: TuningProfile,
     state: State,
@@ -87,6 +90,7 @@ impl ProfileRecovery {
         Ok(Self {
             path,
             key: device_key.to_string(),
+            ready: Box::new(|| Ok(())),
             apply,
             defaults: defaults.clone_profile(),
             state,
@@ -133,6 +137,9 @@ impl ProfileRecovery {
         if self.has_pending() {
             return Err(GpuError::new("Recover the pending trial before applying another profile."));
         }
+        // A declined password prompt changes nothing, so it must not leave a trial to recover either: with
+        // no way to change the card, there would be no way to clear it.
+        (self.ready)()?;
         self.can_confirm = false;
         let mut next = self.copy();
         next.pending = Some(candidate.clone_profile());
@@ -207,8 +214,10 @@ impl ProfileRecovery {
         let device = service.device();
         let key = format!("{}|{}|{}", device.vendor, device.bus_id, device.name);
         let stock = TuningProfile::stock(&service.capabilities(), Some(&device.name));
-        let svc = service.clone();
-        ProfileRecovery::new(directory, &key, &stock, Box::new(move |p| svc.apply(&p)))
+        let (svc, asking) = (service.clone(), service.clone());
+        let mut recovery = ProfileRecovery::new(directory, &key, &stock, Box::new(move |p| svc.apply(&p)))?;
+        recovery.ready = Box::new(move || asking.allow_changes());
+        Ok(recovery)
     }
 
     /// Apply `candidate` as a journalled trial: persist it as pending, apply, then confirm on
@@ -343,6 +352,12 @@ mod tests {
         r.confirm().unwrap();
         assert_eq!(r.last_confirmed().unwrap().core_offset_mhz, 30);
         r.approve_startup("Slot 1").unwrap();
+
+        // One there is no permission for is never written down, so nothing is left to recover.
+        r.ready = Box::new(|| Err(GpuError::new("declined")));
+        assert_eq!(r.trial(&p), vec!["declined".to_string()]);
+        assert!(!r.has_pending());
+        r.ready = Box::new(|| Ok(()));
 
         // A failed trial stays pending and survives a restart.
         let bad = TuningProfile { core_offset_mhz: 999, ..Default::default() };

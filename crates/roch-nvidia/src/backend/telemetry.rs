@@ -283,7 +283,7 @@ impl NvidiaBackend {
             mem_load = wrapper::domain_percent(domains, wrapper::UTIL_FRAME_BUFFER).unwrap_or(0) as f64;
         }
 
-        let memory = nvapi::memory_info(g).ok();
+        let memory = wrapper::memory_info(g, nvml_index);
         let mem_used = memory
             // Saturating: a sample whose free figure reads above the total wrapped to some 4 TB used.
             .map(|m| m.available_dedicated_kb.saturating_sub(m.current_available_dedicated_kb) as f64 / 1024.0)

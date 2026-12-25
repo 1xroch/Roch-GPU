@@ -91,7 +91,9 @@ pub fn read(g: GpuHandle, nvml_index: i32, already: Already) -> Vec<Supplemental
         if domain == wrapper::UTIL_VIDEO_ENGINE {
             s.add("video-load", "Video engine", "%", pct as f64);
         }
-        if domain == wrapper::UTIL_BUS_INTERFACE {
+        // The Linux driver answers 100 for this one nearly all the time, an idle card included, while its
+        // own count of the PCIe traffic (`nvidia-smi dmon -s t`) is next to nothing: not a load.
+        if domain == wrapper::UTIL_BUS_INTERFACE && cfg!(windows) {
             s.add("bus-load", "Bus interface", "%", pct as f64);
         }
     }

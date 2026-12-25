@@ -1,6 +1,6 @@
 //! `NvApiBackend` port: the NVIDIA backend on NVAPI (plus NVML for watts and clock locks).
 //!
-//! Everything goes through the user-mode nvapi64.dll — no kernel driver. Writes need elevation.
+//! Everything goes through the user-mode NVAPI library — no kernel driver. Writes need elevation.
 //! The calls are the private NVAPI ones Afterburner / Inspector use:
 //!   core/mem offset → SetPStates20 with a delta on the Graphics/Memory domain of P0;
 //!   power limit     → ClientPowerPoliciesSetStatus (per-cent-mille: 100000 = 100 %);
@@ -28,6 +28,7 @@ use roch_core::{
 
 use crate::nvapi::{self, GpuHandle, NvError};
 use crate::nvml;
+use crate::wrapper;
 
 /// An internal failure: either a driver error (NVIDIAApiException / NVIDIANotSupportedException,
 /// which some callers translate into their own message) or an already-worded backend error
@@ -286,8 +287,7 @@ impl NvidiaBackend {
                 return Err(e.into());
             }
         };
-        let driver =
-            nvapi::driver_version().map(|v| format!("{}.{:02}", v / 100, v % 100)).unwrap_or_else(|_| "unknown".into());
+        let driver = wrapper::driver_text();
 
         self.devices.clear();
         for (i, &g) in gpus.iter().enumerate() {
@@ -309,12 +309,17 @@ impl NvidiaBackend {
                 vendor: "NVIDIA".into(),
                 bus_id: bus,
                 driver_version: driver.clone(),
-                vram_megabytes: nvapi::memory_info(g).map(|m| m.dedicated_kb as i64 / 1024).unwrap_or(0),
+                vram_megabytes: 0,
                 bios_version: nvapi::bios_version_string(g).unwrap_or_default(),
             });
         }
         self.gpus = gpus;
         self.initialized = true;
+        // Last, because finding a card's NVML index needs its handle and name in place.
+        for i in 0..self.gpus.len() {
+            let memory = wrapper::memory_info(self.gpus[i], self.nvml_index_for(i));
+            self.devices[i].vram_megabytes = memory.map_or(0, |m| i64::from(m.dedicated_kb) / 1024);
+        }
         Ok(())
     }
 
@@ -324,6 +329,12 @@ impl NvidiaBackend {
             return Err(GpuError::new("Backend not initialised."));
         }
         self.gpus.get(index).copied().ok_or_else(|| GpuError::new(format!("NVIDIA GPU index {index} is out of range.")))
+    }
+
+    /// GPU registers by offset, for the Linux helper; an op the driver refused reads `None`.
+    pub fn read_registers(&mut self, gpu: usize, offsets: &[u32]) -> Result<Vec<Option<u32>>> {
+        crate::private::read_registers(self.gpu(gpu)?, offsets)
+            .map_err(|status| GpuError::new(format!("The driver refused a register read: status {status}.")))
     }
 
     fn device_name(&self, index: usize) -> &str {
